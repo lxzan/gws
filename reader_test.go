@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"math"
 	"net"
 	"sync"
 	"testing"
@@ -395,6 +396,22 @@ func TestFrameHeader_Parse(t *testing.T) {
 		var fh = frameHeader{}
 		var _, err = fh.Parse(s)
 		assert.Equal(t, internal.CloseProtocolError, err)
+	})
+
+	t.Run("length exceeds int", func(t *testing.T) {
+		for _, length := range []uint64{1 << 31, 1<<32 + 5, math.MaxInt64} {
+			var h = frameHeader{}
+			h[0], h[1] = 0x82, 127
+			binary.BigEndian.PutUint64(h[2:10], length)
+			var fh = frameHeader{}
+			n, err := fh.Parse(bytes.NewReader(h[:10]))
+			if length > math.MaxInt {
+				assert.Equal(t, internal.CloseMessageTooLarge, err)
+			} else {
+				assert.NoError(t, err)
+				assert.Equal(t, length, uint64(n))
+			}
+		}
 	})
 }
 

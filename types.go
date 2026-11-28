@@ -258,6 +258,9 @@ func (c *frameHeader) Parse(reader io.Reader) (int, error) {
 		if val > math.MaxInt64 {
 			return 0, internal.CloseProtocolError
 		}
+		if val > math.MaxInt {
+			return 0, internal.CloseMessageTooLarge
+		}
 		payloadLength = int(val)
 	default:
 		payloadLength = int(lengthCode)
