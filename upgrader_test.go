@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -461,4 +462,96 @@ func TestServer_RunListener(t *testing.T) {
 		s.RunListener(ln)
 	}()
 	time.Sleep(time.Microsecond)
+}
+
+func TestServer_RunListenerHandshakeLimits(t *testing.T) {
+	start := func(t *testing.T, timeout time.Duration) (net.Listener, chan error) {
+		var server = NewServer(new(BuiltinEventHandler), &ServerOption{HandshakeTimeout: timeout})
+		server.OnError = func(conn net.Conn, err error) {}
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		assert.NoError(t, err)
+		var done = make(chan error, 1)
+		go func() { done <- server.RunListener(listener) }()
+		return listener, done
+	}
+
+	assertClosed := func(t *testing.T, conn net.Conn) {
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, err := io.Copy(io.Discard, conn)
+		var netErr net.Error
+		assert.False(t, errors.As(err, &netErr) && netErr.Timeout(), "connection was not closed")
+	}
+
+	t.Run("listener closed", func(t *testing.T) {
+		listener, done := start(t, time.Second)
+		_ = listener.Close()
+		select {
+		case err := <-done:
+			assert.ErrorIs(t, err, net.ErrClosed)
+		case <-time.After(time.Second):
+			t.Fatal("RunListener did not return after the listener was closed")
+		}
+	})
+
+	t.Run("idle connection", func(t *testing.T) {
+		listener, _ := start(t, 200*time.Millisecond)
+		defer listener.Close()
+		conn, err := net.Dial("tcp", listener.Addr().String())
+		assert.NoError(t, err)
+		defer conn.Close()
+		assertClosed(t, conn)
+	})
+
+	t.Run("invalid request", func(t *testing.T) {
+		listener, _ := start(t, 10*time.Second)
+		defer listener.Close()
+		conn, err := net.Dial("tcp", listener.Addr().String())
+		assert.NoError(t, err)
+		defer conn.Close()
+		_, _ = conn.Write([]byte("invalid\r\n\r\n"))
+		assertClosed(t, conn)
+	})
+
+	t.Run("frame pipelined with request", func(t *testing.T) {
+		var received = make(chan string, 1)
+		var handler = &webSocketMocker{}
+		handler.onMessage = func(socket *Conn, message *Message) { received <- message.Data.String() }
+		var server = NewServer(handler, nil)
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		assert.NoError(t, err)
+		defer listener.Close()
+		go server.RunListener(listener)
+
+		conn, err := net.Dial("tcp", listener.Addr().String())
+		assert.NoError(t, err)
+		defer conn.Close()
+		var payload = []byte("hello")
+		var h = frameHeader{}
+		n, key := h.GenerateHeader(false, true, false, OpcodeText, len(payload))
+		internal.MaskXOR(payload, key)
+		var request = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+			"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+		_, err = conn.Write(append(append([]byte(request), h[:n]...), payload...))
+		assert.NoError(t, err)
+
+		select {
+		case msg := <-received:
+			assert.Equal(t, "hello", msg)
+		case <-time.After(2 * time.Second):
+			t.Fatal("pipelined frame was not delivered")
+		}
+	})
+
+	t.Run("oversized header", func(t *testing.T) {
+		listener, _ := start(t, 10*time.Second)
+		defer listener.Close()
+		conn, err := net.Dial("tcp", listener.Addr().String())
+		assert.NoError(t, err)
+		defer conn.Close()
+		go func() {
+			_, _ = conn.Write([]byte("GET / HTTP/1.1\r\nX-Large: "))
+			_, _ = conn.Write(bytes.Repeat([]byte("a"), 2*http.DefaultMaxHeaderBytes))
+		}()
+		assertClosed(t, conn)
+	})
 }
