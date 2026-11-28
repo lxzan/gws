@@ -210,9 +210,17 @@ func (c *frameHeader) SetMaskKey(offset int, key [4]byte) {
 
 // GenerateHeader 生成帧头
 // Generates a frame header
-// 可以考虑每个客户端连接带一个随机数发生器
-// Consider having a random number generator for each client connection
 func (c *frameHeader) GenerateHeader(isServer bool, fin bool, compress bool, opcode Opcode, length int) (headerLength int, maskBytes []byte) {
+	var maskKey [4]byte
+	if !isServer {
+		maskKey = internal.NewMaskKey()
+	}
+	return c.generateHeader(isServer, fin, compress, opcode, length, maskKey)
+}
+
+// 使用给定的掩码生成帧头
+// Generates a frame header with the given mask key
+func (c *frameHeader) generateHeader(isServer bool, fin bool, compress bool, opcode Opcode, length int, maskKey [4]byte) (headerLength int, maskBytes []byte) {
 	headerLength = 2
 	var b0 = uint8(opcode)
 	if fin {
@@ -226,8 +234,7 @@ func (c *frameHeader) GenerateHeader(isServer bool, fin bool, compress bool, opc
 
 	if !isServer {
 		(*c)[1] |= 128
-		maskNum := internal.AlphabetNumeric.Uint32()
-		binary.LittleEndian.PutUint32((*c)[headerLength:headerLength+4], maskNum)
+		copy((*c)[headerLength:headerLength+4], maskKey[:])
 		maskBytes = (*c)[headerLength : headerLength+4]
 		headerLength += 4
 	}

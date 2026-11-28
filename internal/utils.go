@@ -2,6 +2,7 @@ package internal
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
@@ -9,6 +10,7 @@ import (
 	"net/url"
 	"reflect"
 	"strings"
+	"sync"
 	"unsafe"
 )
 
@@ -37,9 +39,35 @@ func ComputeAcceptKey(challengeKey string) string {
 	return base64.StdEncoding.EncodeToString(h.Sum(nil))
 }
 
+// MaskKeyGenerator 缓存 crypto/rand 生成的随机字节, 用于生成掩码, 非并发安全
+// buffers bytes from crypto/rand to generate mask keys, not safe for concurrent use
+type MaskKeyGenerator struct {
+	buf [512]byte
+	off int
+}
+
+// Next 返回下一个掩码, RFC6455 要求掩码不可预测
+// returns the next mask key, RFC 6455 requires it to be unpredictable
+func (c *MaskKeyGenerator) Next() (key [4]byte) {
+	if c.off == 0 {
+		if _, err := rand.Read(c.buf[:]); err != nil {
+			panic(err)
+		}
+	}
+	copy(key[:], c.buf[c.off:c.off+4])
+	c.off = (c.off + 4) % len(c.buf)
+	return key
+}
+
+var maskKeyGenerators = sync.Pool{New: func() any { return new(MaskKeyGenerator) }}
+
+// NewMaskKey 并发安全地生成掩码
+// generates a mask key, safe for concurrent use
 func NewMaskKey() [4]byte {
-	n := AlphabetNumeric.Uint32()
-	return [4]byte{byte(n), byte(n >> 8), byte(n >> 16), byte(n >> 24)}
+	var g = maskKeyGenerators.Get().(*MaskKeyGenerator)
+	var key = g.Next()
+	maskKeyGenerators.Put(g)
+	return key
 }
 
 // MethodExists

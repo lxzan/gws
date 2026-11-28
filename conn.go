@@ -98,6 +98,10 @@ type Conn struct {
 	urr *uncompressedMessageReader
 	crr *messageReader
 
+	// 客户端掩码生成器, 在持有 mu 时使用
+	// Client mask key generator, used while holding mu
+	maskKeys *internal.MaskKeyGenerator
+
 	// NextReader 代数, 每次返回新 reader 时递增, 用于检测过期的 reader 句柄.
 	// NextReader generation, incremented on each new reader, used to detect stale handles.
 	readGen uint32
