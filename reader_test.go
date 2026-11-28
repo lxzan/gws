@@ -6,7 +6,9 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -457,5 +459,52 @@ func TestConn_ReadMessage(t *testing.T) {
 		})
 		assert.NoError(t, err)
 		client.ReadLoop()
+	})
+}
+
+func TestReadFrame_LargeDeclaredLengthDoesNotPreallocate(t *testing.T) {
+	const declared = 8 << 20
+
+	header := func(b0 byte) []byte {
+		var h = make([]byte, 14)
+		h[0], h[1] = b0, 0xFF
+		binary.BigEndian.PutUint64(h[2:10], declared)
+		return append(h, make([]byte, 16)...)
+	}
+
+	allocated := func(read func(server *Conn) error, frame []byte, deflate bool) uint64 {
+		var serverOption = &ServerOption{PermessageDeflate: PermessageDeflate{Enabled: deflate}}
+		var clientOption = &ClientOption{PermessageDeflate: PermessageDeflate{Enabled: deflate}}
+		server, client := newPeer(new(BuiltinEventHandler), serverOption, new(BuiltinEventHandler), clientOption)
+		go func() {
+			_, _ = client.NetConn().Write(frame)
+			_ = client.NetConn().Close()
+		}()
+
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		assert.Error(t, read(server))
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+
+	t.Run("readFrame", func(t *testing.T) {
+		n := allocated(func(server *Conn) error {
+			_, err := server.readFrame()
+			return err
+		}, header(0x82), false)
+		assert.Less(t, n, uint64(declared/4))
+	})
+
+	t.Run("NextReader compressed", func(t *testing.T) {
+		n := allocated(func(server *Conn) error {
+			_, r, err := server.NextReader()
+			if err != nil {
+				return err
+			}
+			_, err = io.ReadAll(r)
+			return err
+		}, header(0xC2), true)
+		assert.Less(t, n, uint64(declared/4))
 	})
 }
