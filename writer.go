@@ -180,7 +180,7 @@ func (c *Conn) genFrame(opcode Opcode, payload internal.Payload, cfg frameConfig
 	}
 
 	var header = frameHeader{}
-	headerLength, maskBytes := header.generateHeader(c.isServer, cfg.fin, false, opcode, n, c.maskKey(cfg.broadcast))
+	headerLength, maskBytes := header.GenerateHeader(c.isServer, cfg.fin, false, opcode, n)
 	payload.WriteToBuffer(buf)
 	var contents = buf.Bytes()
 	if !c.isServer {
@@ -190,22 +190,6 @@ func (c *Conn) genFrame(opcode Opcode, payload internal.Payload, cfg frameConfig
 	copy(contents[m:], header[:headerLength])
 	buf.Next(m)
 	return buf, nil
-}
-
-// 返回客户端帧的掩码. 非广播帧在持有 mu 时生成, 可使用连接自身的生成器.
-// Returns the mask key for client frames. Non-broadcast frames are generated while holding mu,
-// so the connection's own generator can be used.
-func (c *Conn) maskKey(broadcast bool) [4]byte {
-	if c.isServer {
-		return [4]byte{}
-	}
-	if broadcast {
-		return internal.NewMaskKey()
-	}
-	if c.maskKeys == nil {
-		c.maskKeys = new(internal.MaskKeyGenerator)
-	}
-	return c.maskKeys.Next()
 }
 
 // 压缩数据并生成帧
@@ -221,7 +205,7 @@ func (c *Conn) compressData(opcode Opcode, payload internal.Payload, buf *bytes.
 	var contents = buf.Bytes()
 	var payloadSize = buf.Len() - frameHeaderSize
 	var header = frameHeader{}
-	headerLength, maskBytes := header.generateHeader(c.isServer, cfg.fin, true, opcode, payloadSize, c.maskKey(cfg.broadcast))
+	headerLength, maskBytes := header.GenerateHeader(c.isServer, cfg.fin, true, opcode, payloadSize)
 	if !c.isServer {
 		internal.MaskXOR(contents[frameHeaderSize:], maskBytes)
 	}

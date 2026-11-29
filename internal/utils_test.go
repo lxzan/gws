@@ -289,11 +289,10 @@ func TestGetAddrFromURL(t *testing.T) {
 	})
 }
 
-func TestMaskKeyGenerator(t *testing.T) {
-	var g MaskKeyGenerator
+func TestNewMaskKeyUnique(t *testing.T) {
 	var keys = make(map[[4]byte]struct{})
 	for i := 0; i < 1000; i++ {
-		keys[g.Next()] = struct{}{}
+		keys[NewMaskKey()] = struct{}{}
 	}
 	assert.Greater(t, len(keys), 990)
 }
