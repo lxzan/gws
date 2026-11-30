@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -339,21 +340,78 @@ func (c *Server) RunTLS(addr string, certFile, keyFile string) error {
 func (c *Server) RunListener(listener net.Listener) error {
 	defer listener.Close()
 
+	var delay time.Duration
 	for {
 		netConn, err := listener.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return err
+			}
 			c.OnError(netConn, err)
+			delay = internal.SelectValue(delay == 0, 5*time.Millisecond, 2*delay)
+			if delay > time.Second {
+				delay = time.Second
+			}
+			time.Sleep(delay)
 			continue
 		}
+		delay = 0
 
-		go func(conn net.Conn) {
-			br := c.option.config.brPool.Get()
-			br.Reset(conn)
-			if r, err := http.ReadRequest(br); err != nil {
-				c.OnError(conn, err)
-			} else {
-				c.OnRequest(conn, br, r)
-			}
-		}(netConn)
+		go c.serveConn(netConn)
 	}
+}
+
+// 读取握手请求, 读取过程受 HandshakeTimeout 和请求头大小限制
+// Reads the handshake request, bounded by HandshakeTimeout and a header size limit
+func (c *Server) serveConn(conn net.Conn) {
+	var hr = &handshakeReader{r: conn, n: http.DefaultMaxHeaderBytes}
+	var br = c.option.config.brPool.Get()
+	br.Reset(hr)
+
+	err := conn.SetReadDeadline(time.Now().Add(c.option.HandshakeTimeout))
+	var r *http.Request
+	if err == nil {
+		r, err = http.ReadRequest(br)
+	}
+	if err == nil {
+		err = conn.SetReadDeadline(time.Time{})
+	}
+	if err != nil {
+		c.OnError(conn, err)
+		_ = conn.Close()
+		br.Reset(nil)
+		c.option.config.brPool.Put(br)
+		return
+	}
+
+	if br.Buffered() == 0 {
+		br.Reset(conn)
+	} else {
+		hr.n = -1
+	}
+	c.OnRequest(conn, br, r)
+}
+
+var errHeaderTooLarge = errors.New("gws: request header too large")
+
+// 限制握手请求的读取字节数, n < 0 表示不限制
+// Limits the bytes read for the handshake request, n < 0 means unlimited
+type handshakeReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *handshakeReader) Read(p []byte) (int, error) {
+	if c.n < 0 {
+		return c.r.Read(p)
+	}
+	if c.n == 0 {
+		return 0, errHeaderTooLarge
+	}
+	if int64(len(p)) > c.n {
+		p = p[:c.n]
+	}
+	n, err := c.r.Read(p)
+	c.n -= int64(n)
+	return n, err
 }
