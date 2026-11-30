@@ -62,6 +62,10 @@ var (
 	// Handshake error, request header does not pass checksum.
 	ErrHandshake = errors.New("gws: handshake error")
 
+	// ErrHandshakeHeaderTooLarge 握手请求头超出大小限制
+	// Handshake request header exceeds the size limit
+	ErrHandshakeHeaderTooLarge = errors.New("gws: handshake request header too large")
+
 	// ErrCompressionNegotiation 压缩拓展协商失败, 请尝试关闭压缩
 	// Compression extension negotiation failed, please try to disable compression.
 	ErrCompressionNegotiation = errors.New("gws: invalid compression negotiation")
@@ -208,9 +212,11 @@ func (c *frameHeader) SetMaskKey(offset int, key [4]byte) {
 	copy((*c)[offset:offset+4], key[0:])
 }
 
-// GenerateHeader 生成帧头
-// Generates a frame header
-func (c *frameHeader) GenerateHeader(isServer bool, fin bool, compress bool, opcode Opcode, length int) (headerLength int, maskBytes []byte) {
+// GenerateHeader 生成帧头.
+// 客户端帧需要提供掩码生成器(通常为 Conn.maskKeyGenerator), 服务端帧不会加掩码, 可以传 nil.
+// Generates a frame header. Client frames require a mask key generator (usually
+// Conn.maskKeyGenerator); server frames are never masked, so nil is accepted.
+func (c *frameHeader) GenerateHeader(isServer bool, fin bool, compress bool, opcode Opcode, length int, maskKeys *internal.MaskKeyGenerator) (headerLength int, maskBytes []byte) {
 	headerLength = 2
 	var b0 = uint8(opcode)
 	if fin {
@@ -224,7 +230,7 @@ func (c *frameHeader) GenerateHeader(isServer bool, fin bool, compress bool, opc
 
 	if !isServer {
 		(*c)[1] |= 128
-		maskKey := internal.NewMaskKey()
+		maskKey := maskKeys.NewMaskKey()
 		copy((*c)[headerLength:headerLength+4], maskKey[:])
 		maskBytes = (*c)[headerLength : headerLength+4]
 		headerLength += 4

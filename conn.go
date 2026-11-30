@@ -56,6 +56,10 @@ type Conn struct {
 	// Frame header
 	fh frameHeader
 
+	// 掩码生成器, 客户端连接必须初始化, 服务端不使用
+	// Mask key generator, must be initialized for client connections and unused on the server
+	maskKeyGenerator *internal.MaskKeyGenerator
+
 	// 事件处理器
 	// Event handler
 	handler Event

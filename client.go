@@ -187,6 +187,7 @@ func (c *connector) handshake() (*Conn, *http.Response, error) {
 		br:                br,
 		continuationFrame: continuationFrame{},
 		fh:                frameHeader{},
+		maskKeyGenerator:  internal.NewMaskKeyGenerator(),
 		handler:           c.eventHandler,
 		closed:            0,
 		deflater:          new(deflater),

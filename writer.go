@@ -180,7 +180,7 @@ func (c *Conn) genFrame(opcode Opcode, payload internal.Payload, cfg frameConfig
 	}
 
 	var header = frameHeader{}
-	headerLength, maskBytes := header.GenerateHeader(c.isServer, cfg.fin, false, opcode, n)
+	headerLength, maskBytes := header.GenerateHeader(c.isServer, cfg.fin, false, opcode, n, c.maskKeyGenerator)
 	payload.WriteToBuffer(buf)
 	var contents = buf.Bytes()
 	if !c.isServer {
@@ -205,7 +205,7 @@ func (c *Conn) compressData(opcode Opcode, payload internal.Payload, buf *bytes.
 	var contents = buf.Bytes()
 	var payloadSize = buf.Len() - frameHeaderSize
 	var header = frameHeader{}
-	headerLength, maskBytes := header.GenerateHeader(c.isServer, cfg.fin, true, opcode, payloadSize)
+	headerLength, maskBytes := header.GenerateHeader(c.isServer, cfg.fin, true, opcode, payloadSize, c.maskKeyGenerator)
 	if !c.isServer {
 		internal.MaskXOR(contents[frameHeaderSize:], maskBytes)
 	}
@@ -268,12 +268,17 @@ func (c *Broadcaster) Broadcast(socket *Conn, callback func(error)) error {
 	var msg = c.msgs[idx]
 
 	msg.once.Do(func() {
+		// genFrame 会读写连接的压缩字典和掩码生成器, 必须与其它写操作串行.
+		// genFrame touches the per-connection compression dictionary and mask key
+		// generator, so it must be serialized with the other writes.
+		socket.mu.Lock()
 		msg.frame, msg.err = socket.genFrame(c.opcode, internal.Bytes(c.payload), frameConfig{
 			fin:           true,
 			compress:      socket.pd.Enabled,
 			broadcast:     true,
 			checkEncoding: socket.config.CheckUtf8Enabled,
 		})
+		socket.mu.Unlock()
 	})
 	if msg.err != nil {
 		return msg.err

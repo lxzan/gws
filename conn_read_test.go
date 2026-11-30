@@ -301,7 +301,7 @@ func TestConn_NextReader(t *testing.T) {
 		server, client := newPeer(serverHandler, &ServerOption{}, clientHandler, &ClientOption{})
 		go func() {
 			header := frameHeader{}
-			headerLength, maskBytes := header.GenerateHeader(false, true, false, OpcodeText, 16)
+			headerLength, maskBytes := header.GenerateHeader(false, true, false, OpcodeText, 16, internal.NewMaskKeyGenerator())
 			payload := internal.AlphabetNumeric.Generate(4)
 			internal.MaskXOR(payload, maskBytes)
 			_, _ = client.conn.Write(header[:headerLength])
@@ -416,7 +416,7 @@ func TestConn_NextReader(t *testing.T) {
 		go func() {
 			payload := []byte("bad")
 			header := frameHeader{}
-			headerLength, maskBytes := header.GenerateHeader(false, true, false, OpcodeText, len(payload))
+			headerLength, maskBytes := header.GenerateHeader(false, true, false, OpcodeText, len(payload), internal.NewMaskKeyGenerator())
 			header[0] |= 0x20
 			internal.MaskXOR(payload, maskBytes)
 			_, _ = client.conn.Write(header[:headerLength])
@@ -561,7 +561,7 @@ func TestConn_ReadMessageManual(t *testing.T) {
 		go func() { _, _ = io.Copy(io.Discard, client.NetConn()) }()
 		go func() {
 			header := frameHeader{}
-			header.GenerateHeader(false, true, false, OpcodeText, 0)
+			header.GenerateHeader(false, true, false, OpcodeText, 0, internal.NewMaskKeyGenerator())
 			header[1] = 127 | 128
 			binary.BigEndian.PutUint64(header[2:10], 0x8000000000000001)
 			maskNum := internal.AlphabetNumeric.Uint32()
@@ -581,7 +581,7 @@ func TestConn_ReadMessageManual(t *testing.T) {
 		go func() { _, _ = io.Copy(io.Discard, client.NetConn()) }()
 		go func() {
 			header := frameHeader{}
-			headerLength, _ := header.GenerateHeader(false, true, false, OpcodePing, 0)
+			headerLength, _ := header.GenerateHeader(false, true, false, OpcodePing, 0, internal.NewMaskKeyGenerator())
 			header[0] |= 0x40 // set RSV1
 			_, _ = client.conn.Write(header[:headerLength])
 		}()
@@ -599,7 +599,7 @@ func TestConn_ReadMessageManual(t *testing.T) {
 		go func() {
 			payload := []byte("hello")
 			header := frameHeader{}
-			headerLength, maskBytes := header.GenerateHeader(false, true, false, OpcodeText, len(payload))
+			headerLength, maskBytes := header.GenerateHeader(false, true, false, OpcodeText, len(payload), internal.NewMaskKeyGenerator())
 			header[0] |= 0x20 // set RSV2
 			internal.MaskXOR(payload, maskBytes)
 			_, _ = client.conn.Write(header[:headerLength])
@@ -675,7 +675,7 @@ func TestConn_ReadDataFrameHeader(t *testing.T) {
 		server, client := newPeer(serverHandler, &ServerOption{}, clientHandler, &ClientOption{})
 		go func() {
 			header := frameHeader{}
-			headerLength, _ := header.GenerateHeader(true, true, false, OpcodeText, 0)
+			headerLength, _ := header.GenerateHeader(true, true, false, OpcodeText, 0, nil)
 			_, _ = client.conn.Write(header[:headerLength])
 		}()
 
@@ -728,7 +728,7 @@ func TestConn_ReadDataFrameHeader(t *testing.T) {
 		go func() {
 			payload := []byte("bad")
 			header := frameHeader{}
-			headerLength, maskBytes := header.GenerateHeader(false, true, false, OpcodeText, len(payload))
+			headerLength, maskBytes := header.GenerateHeader(false, true, false, OpcodeText, len(payload), internal.NewMaskKeyGenerator())
 			header[0] |= 0x20
 			internal.MaskXOR(payload, maskBytes)
 			_, _ = client.conn.Write(header[:headerLength])
@@ -748,7 +748,7 @@ func TestConn_ReadDataFrameHeader(t *testing.T) {
 		go func() {
 			payload := []byte("bad")
 			header := frameHeader{}
-			headerLength, maskBytes := header.GenerateHeader(false, true, false, OpcodeText, len(payload))
+			headerLength, maskBytes := header.GenerateHeader(false, true, false, OpcodeText, len(payload), internal.NewMaskKeyGenerator())
 			header[0] |= 0x10
 			internal.MaskXOR(payload, maskBytes)
 			_, _ = client.conn.Write(header[:headerLength])
@@ -885,7 +885,7 @@ func writeFragmentedCompressed(c *Conn, opcode Opcode, payload []byte) error {
 
 func writeRawFrame(c *Conn, opcode Opcode, payload []byte, fin bool, compress bool) error {
 	var header = frameHeader{}
-	headerLength, maskBytes := header.GenerateHeader(c.isServer, fin, compress, opcode, len(payload))
+	headerLength, maskBytes := header.GenerateHeader(c.isServer, fin, compress, opcode, len(payload), c.maskKeyGenerator)
 	if len(payload) > 0 && !c.isServer {
 		internal.MaskXOR(payload, maskBytes)
 	}

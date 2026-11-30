@@ -154,7 +154,14 @@ func (c *Upgrader) Upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error
 	if err != nil {
 		return nil, err
 	}
-	return c.UpgradeFromConn(netConn, br, r)
+	socket, err := c.UpgradeFromConn(netConn, br, r)
+	if err != nil {
+		// 升级失败时连接已被关闭, 回收读取缓冲区
+		// The connection has already been closed on failure, reclaim the read buffer
+		br.Reset(nil)
+		c.option.config.brPool.Put(br)
+	}
+	return socket, err
 }
 
 // UpgradeFromConn 从现有的网络连接升级到 WebSocket 连接
@@ -290,6 +297,10 @@ func NewServer(eventHandler Event, option *ServerOption) *Server {
 		socket, err := c.GetUpgrader().UpgradeFromConn(conn, br, r)
 		if err != nil {
 			c.OnError(conn, err)
+			// 升级失败时连接已被关闭, 回收读取缓冲区
+			// The connection has been closed on failure, reclaim the read buffer
+			br.Reset(nil)
+			c.option.config.brPool.Put(br)
 		} else {
 			socket.ReadLoop()
 		}
@@ -344,7 +355,7 @@ func (c *Server) RunListener(listener net.Listener) error {
 	for {
 		netConn, err := listener.Accept()
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
+			if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
 				return err
 			}
 			c.OnError(netConn, err)
@@ -372,12 +383,23 @@ func (c *Server) serveConn(conn net.Conn) {
 	var r *http.Request
 	if err == nil {
 		r, err = http.ReadRequest(br)
+		// 截断点落在 CRLF 边界时 http 可能返回 malformed MIME header, 此时限制器已被读满,
+		// 仍应归类为请求头超限, 便于 OnError 侧统一处理.
+		// The parser may report a malformed MIME header when the cut lands on a CRLF boundary;
+		// an exhausted limiter means the header was too large, so normalize the error.
+		if err != nil && hr.exhausted() {
+			err = ErrHandshakeHeaderTooLarge
+		}
 	}
 	if err == nil {
 		err = conn.SetReadDeadline(time.Time{})
 	}
 	if err != nil {
 		c.OnError(conn, err)
+		// 尽力返回 400, 设置写超时避免被不读响应的客户端阻塞
+		// Best-effort 400 response, with a write deadline so non-reading clients cannot block us
+		_ = conn.SetWriteDeadline(time.Now().Add(c.option.HandshakeTimeout))
+		_ = c.upgrader.writeErr(conn, err)
 		_ = conn.Close()
 		br.Reset(nil)
 		c.option.config.brPool.Put(br)
@@ -392,8 +414,6 @@ func (c *Server) serveConn(conn net.Conn) {
 	c.OnRequest(conn, br, r)
 }
 
-var errHeaderTooLarge = errors.New("gws: request header too large")
-
 // 限制握手请求的读取字节数, n < 0 表示不限制
 // Limits the bytes read for the handshake request, n < 0 means unlimited
 type handshakeReader struct {
@@ -406,7 +426,7 @@ func (c *handshakeReader) Read(p []byte) (int, error) {
 		return c.r.Read(p)
 	}
 	if c.n == 0 {
-		return 0, errHeaderTooLarge
+		return 0, ErrHandshakeHeaderTooLarge
 	}
 	if int64(len(p)) > c.n {
 		p = p[:c.n]
@@ -415,3 +435,7 @@ func (c *handshakeReader) Read(p []byte) (int, error) {
 	c.n -= int64(n)
 	return n, err
 }
+
+// exhausted 报告读取上限是否已被耗尽
+// Reports whether the read limit has been exhausted
+func (c *handshakeReader) exhausted() bool { return c.n == 0 }

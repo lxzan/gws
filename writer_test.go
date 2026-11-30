@@ -31,7 +31,7 @@ func testWrite(c *Conn, fin bool, opcode Opcode, payload []byte) error {
 
 	var header = frameHeader{}
 	var n = len(payload)
-	headerLength, maskBytes := header.GenerateHeader(c.isServer, fin, useCompress, opcode, n)
+	headerLength, maskBytes := header.GenerateHeader(c.isServer, fin, useCompress, opcode, n, c.maskKeyGenerator)
 	if !c.isServer {
 		internal.MaskXOR(payload, maskBytes)
 	}
@@ -392,6 +392,40 @@ func TestNewBroadcaster(t *testing.T) {
 		_ = broadcaster.Broadcast(server, nil)
 		wg.Wait()
 	})
+}
+
+// Broadcast 在生成广播帧时会读写连接的压缩字典和掩码生成器, 必须持有 Conn.mu,
+// 否则与同一连接上的其它写操作并发时会数据竞争.
+// Broadcast touches the connection's compression dictionary and mask key generator
+// while generating the frame, so it must hold Conn.mu.
+func TestBroadcaster_GeneratesUnderConnLock(t *testing.T) {
+	var conn = &Conn{
+		conn:             &benchConn{},
+		config:           initClientOption(nil).getConfig(),
+		maskKeyGenerator: internal.NewMaskKeyGenerator(),
+		writeQueue:       workerQueue{maxConcurrency: 1},
+	}
+	var broadcaster = NewBroadcaster(OpcodeText, []byte("hello"))
+
+	conn.mu.Lock()
+	var done = make(chan error, 1)
+	go func() { done <- broadcaster.Broadcast(conn, nil) }()
+
+	select {
+	case err := <-done:
+		conn.mu.Unlock()
+		t.Fatalf("Broadcast generated the frame without holding Conn.mu: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	conn.mu.Unlock()
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Broadcast did not return after the lock was released")
+	}
+	_ = broadcaster.Close()
 }
 
 func TestBroadcaster_BroadcastCallback(t *testing.T) {

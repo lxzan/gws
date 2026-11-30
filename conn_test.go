@@ -87,7 +87,7 @@ func TestOthers(t *testing.T) {
 func TestConn_Close(t *testing.T) {
 	conn, _ := net.Pipe()
 	var options = initServerOption(nil)
-	var socket = &Conn{conn: conn, config: options.getConfig()}
+	var socket = &Conn{conn: conn, config: options.getConfig(), maskKeyGenerator: internal.NewMaskKeyGenerator()}
 	_ = conn.Close()
 	assert.Error(t, socket.SetDeadline(time.Time{}))
 	assert.Error(t, socket.SetReadDeadline(time.Time{}))

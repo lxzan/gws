@@ -340,7 +340,7 @@ func TestFrameHeader_Parse(t *testing.T) {
 		s, c := net.Pipe()
 		go func() {
 			h := frameHeader{}
-			h.GenerateHeader(false, true, false, OpcodeText, 500)
+			h.GenerateHeader(false, true, false, OpcodeText, 500, internal.NewMaskKeyGenerator())
 			c.Write(h[:2])
 			c.Close()
 		}()
@@ -355,7 +355,7 @@ func TestFrameHeader_Parse(t *testing.T) {
 		s, c := net.Pipe()
 		go func() {
 			h := frameHeader{}
-			h.GenerateHeader(false, true, false, OpcodeText, 1024*1024)
+			h.GenerateHeader(false, true, false, OpcodeText, 1024*1024, internal.NewMaskKeyGenerator())
 			c.Write(h[:2])
 			c.Close()
 		}()
@@ -370,7 +370,7 @@ func TestFrameHeader_Parse(t *testing.T) {
 		s, c := net.Pipe()
 		go func() {
 			h := frameHeader{}
-			h.GenerateHeader(false, true, false, OpcodeText, 1024*1024)
+			h.GenerateHeader(false, true, false, OpcodeText, 1024*1024, internal.NewMaskKeyGenerator())
 			c.Write(h[:10])
 			c.Close()
 		}()
@@ -385,7 +385,7 @@ func TestFrameHeader_Parse(t *testing.T) {
 		s, c := net.Pipe()
 		go func() {
 			h := frameHeader{}
-			h.GenerateHeader(true, true, false, OpcodeText, 0)
+			h.GenerateHeader(true, true, false, OpcodeText, 0, nil)
 			h[1] = 127
 			binary.BigEndian.PutUint64(h[2:10], 0x8000000000000001)
 			c.Write(h[:10])

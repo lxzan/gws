@@ -502,14 +502,17 @@ func TestServer_RunListenerHandshakeLimits(t *testing.T) {
 		assertClosed(t, conn)
 	})
 
-	t.Run("invalid request", func(t *testing.T) {
+	t.Run("invalid request returns 400 and closes", func(t *testing.T) {
 		listener, _ := start(t, 10*time.Second)
 		defer listener.Close()
 		conn, err := net.Dial("tcp", listener.Addr().String())
 		assert.NoError(t, err)
 		defer conn.Close()
 		_, _ = conn.Write([]byte("invalid\r\n\r\n"))
-		assertClosed(t, conn)
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		response, err := io.ReadAll(conn)
+		assert.NoError(t, err)
+		assert.True(t, bytes.HasPrefix(response, []byte("HTTP/1.1 400 Bad Request")), "unexpected response: %q", response)
 	})
 
 	t.Run("frame pipelined with request", func(t *testing.T) {
@@ -527,7 +530,7 @@ func TestServer_RunListenerHandshakeLimits(t *testing.T) {
 		defer conn.Close()
 		var payload = []byte("hello")
 		var h = frameHeader{}
-		n, key := h.GenerateHeader(false, true, false, OpcodeText, len(payload))
+		n, key := h.GenerateHeader(false, true, false, OpcodeText, len(payload), internal.NewMaskKeyGenerator())
 		internal.MaskXOR(payload, key)
 		var request = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
 			"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
@@ -554,4 +557,121 @@ func TestServer_RunListenerHandshakeLimits(t *testing.T) {
 		}()
 		assertClosed(t, conn)
 	})
+
+	t.Run("oversized header reports ErrHandshakeHeaderTooLarge", func(t *testing.T) {
+		var errCh = make(chan error, 4)
+		var server = NewServer(new(BuiltinEventHandler), nil)
+		server.OnError = func(conn net.Conn, err error) { errCh <- err }
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		assert.NoError(t, err)
+		defer listener.Close()
+		go server.RunListener(listener)
+
+		conn, err := net.Dial("tcp", listener.Addr().String())
+		assert.NoError(t, err)
+		defer conn.Close()
+		go func() {
+			_, _ = conn.Write([]byte("GET / HTTP/1.1\r\nHost: localhost\r\nX-Large: "))
+			_, _ = conn.Write(bytes.Repeat([]byte("a"), http.DefaultMaxHeaderBytes))
+		}()
+
+		select {
+		case err = <-errCh:
+			assert.ErrorIs(t, err, ErrHandshakeHeaderTooLarge)
+		case <-time.After(5 * time.Second):
+			t.Fatal("expected ErrHandshakeHeaderTooLarge")
+		}
+	})
+
+	t.Run("oversized header cut on a CRLF boundary", func(t *testing.T) {
+		// 构造总长为 limit+1 的请求, 使截断点落在最后的 "\r\n" 中间: HTTP 解析器可能报
+		// malformed MIME header 而不是读取错误, 这里仍应归类为请求头超限.
+		// Build a request of limit+1 bytes so the cut lands inside the final CRLF: the HTTP
+		// parser may report a malformed header instead of the read error, which must still be
+		// classified as an oversized header.
+		const prefix = "GET / HTTP/1.1\r\nHost: localhost\r\nX-Large: "
+		const suffix = "\r\n\r\n"
+		var total = http.DefaultMaxHeaderBytes + 1
+		var request = make([]byte, 0, total)
+		request = append(request, prefix...)
+		request = append(request, bytes.Repeat([]byte("a"), total-len(prefix)-len(suffix))...)
+		request = append(request, suffix...)
+
+		var errCh = make(chan error, 4)
+		var server = NewServer(new(BuiltinEventHandler), nil)
+		server.OnError = func(conn net.Conn, err error) { errCh <- err }
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		assert.NoError(t, err)
+		defer listener.Close()
+		go server.RunListener(listener)
+
+		conn, err := net.Dial("tcp", listener.Addr().String())
+		assert.NoError(t, err)
+		defer conn.Close()
+		go func() { _, _ = conn.Write(request) }()
+
+		select {
+		case err = <-errCh:
+			assert.ErrorIs(t, err, ErrHandshakeHeaderTooLarge)
+		case <-time.After(5 * time.Second):
+			t.Fatal("expected ErrHandshakeHeaderTooLarge")
+		}
+	})
+
+	t.Run("read deadline cleared before OnRequest", func(t *testing.T) {
+		var readErr = make(chan error, 1)
+		var server = NewServer(new(BuiltinEventHandler), &ServerOption{HandshakeTimeout: 500 * time.Millisecond})
+		server.OnRequest = func(conn net.Conn, br *bufio.Reader, r *http.Request) {
+			defer conn.Close()
+			// 空闲超过 HandshakeTimeout 后仍应能读取, 说明 serveConn 在交给 OnRequest 前清除了读截止时间
+			// The connection must still be readable after idling past HandshakeTimeout, which
+			// proves serveConn cleared the read deadline before calling OnRequest.
+			time.Sleep(700 * time.Millisecond)
+			var buf [1]byte
+			_, err := conn.Read(buf[:])
+			readErr <- err
+		}
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		assert.NoError(t, err)
+		defer listener.Close()
+		go server.RunListener(listener)
+
+		conn, err := net.Dial("tcp", listener.Addr().String())
+		assert.NoError(t, err)
+		defer conn.Close()
+		var request = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+			"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+		_, err = conn.Write([]byte(request))
+		assert.NoError(t, err)
+		time.Sleep(900 * time.Millisecond)
+		_, err = conn.Write([]byte("x"))
+		assert.NoError(t, err)
+
+		select {
+		case err = <-readErr:
+			assert.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("the server did not read after the handshake deadline")
+		}
+	})
+
+	t.Run("listener closed with io.ErrClosedPipe", func(t *testing.T) {
+		var server = NewServer(new(BuiltinEventHandler), nil)
+		var done = make(chan error, 1)
+		go func() { done <- server.RunListener(closedPipeListener{}) }()
+		select {
+		case err := <-done:
+			assert.ErrorIs(t, err, io.ErrClosedPipe)
+		case <-time.After(time.Second):
+			t.Fatal("RunListener did not return for a closed listener")
+		}
+	})
 }
+
+// closedPipeListener 模拟关闭后返回 io.ErrClosedPipe 的监听器(如 kcp-go)
+// simulates a listener that reports io.ErrClosedPipe once closed (e.g. kcp-go)
+type closedPipeListener struct{}
+
+func (closedPipeListener) Accept() (net.Conn, error) { return nil, io.ErrClosedPipe }
+func (closedPipeListener) Close() error              { return nil }
+func (closedPipeListener) Addr() net.Addr            { return &net.TCPAddr{} }

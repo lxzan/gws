@@ -38,6 +38,9 @@ func serveWebSocket(
 		readQueue:   make(channel, 8),
 		pd:          pd,
 	}
+	if !isServer {
+		socket.maskKeyGenerator = internal.NewMaskKeyGenerator()
+	}
 	if compressEnabled {
 		if isServer {
 			socket.deflater = new(deflaterPool).initialize(pd, config.ReadMaxPayloadSize).Select()
@@ -202,7 +205,7 @@ func TestConn_WriteAsync(t *testing.T) {
 
 		{
 			var fh = frameHeader{}
-			var n, _ = fh.GenerateHeader(true, true, false, OpcodeText, 0)
+			var n, _ = fh.GenerateHeader(true, true, false, OpcodeText, 0, nil)
 			go func() { client.conn.Write(fh[:n]) }()
 		}
 

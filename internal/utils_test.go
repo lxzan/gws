@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"unsafe"
 
@@ -81,7 +82,7 @@ func TestFNV64(t *testing.T) {
 }
 
 func TestNewMaskKey(t *testing.T) {
-	var key = NewMaskKey()
+	var key = NewMaskKeyGenerator().NewMaskKey()
 	assert.Equal(t, 4, len(key))
 }
 
@@ -291,8 +292,42 @@ func TestGetAddrFromURL(t *testing.T) {
 
 func TestNewMaskKeyUnique(t *testing.T) {
 	var keys = make(map[[4]byte]struct{})
+	var generator = NewMaskKeyGenerator()
 	for i := 0; i < 1000; i++ {
-		keys[NewMaskKey()] = struct{}{}
+		keys[generator.NewMaskKey()] = struct{}{}
 	}
 	assert.Greater(t, len(keys), 990)
+}
+
+// 每个连接持有独立的生成器, 并发使用时不能共享缓冲区, 也不能产生重复的掩码
+// Each connection owns its own generator; concurrent use must not share a buffer
+// or produce duplicated keys
+func TestNewMaskKeyConcurrent(t *testing.T) {
+	const workers = 16
+	const perWorker = 200
+
+	var mu sync.Mutex
+	var keys = make(map[[4]byte]struct{}, workers*perWorker)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var generator = NewMaskKeyGenerator()
+			var local = make([][4]byte, 0, perWorker)
+			for j := 0; j < perWorker; j++ {
+				local = append(local, generator.NewMaskKey())
+			}
+			mu.Lock()
+			for _, key := range local {
+				keys[key] = struct{}{}
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+
+	// 3200 个 32 位随机数的期望碰撞数约为 0.001, 留少量余量避免极端情况下的偶发失败
+	// 3200 32-bit keys have an expected collision count of ~0.001; keep a small slack
+	assert.Greater(t, len(keys), workers*perWorker-3)
 }

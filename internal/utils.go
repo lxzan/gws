@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"reflect"
 	"strings"
-	"sync"
 	"unsafe"
 )
 
@@ -39,25 +38,45 @@ func ComputeAcceptKey(challengeKey string) string {
 	return base64.StdEncoding.EncodeToString(h.Sum(nil))
 }
 
-type maskKeyGenerator struct {
-	buf [512]byte
+const (
+	// 单个掩码的长度
+	// Length of a single mask key
+	maskKeySize = 4
+
+	// 掩码缓冲区大小, 必须是 maskKeySize 的整数倍, 保证单个掩码不会跨越缓冲区边界
+	// Mask key buffer size, must be a multiple of maskKeySize so a single key never straddles the boundary
+	maskKeyBufferSize = 512
+)
+
+// 编译期断言: maskKeyBufferSize 必须是 maskKeySize 的整数倍
+// Compile-time assertion: maskKeyBufferSize must be a multiple of maskKeySize
+var _ = [1]struct{}{}[maskKeyBufferSize%maskKeySize]
+
+// MaskKeyGenerator 掩码生成器, 批量从 crypto/rand 取数后逐段使用.
+// 每个客户端连接持有自己的实例, 避免全局内存池的竞争与 GC 回收.
+// MaskKeyGenerator produces mask keys from a batch of crypto/rand bytes. Each client
+// connection owns one instance, avoiding the contention and GC churn of a global pool.
+type MaskKeyGenerator struct {
+	buf [maskKeyBufferSize]byte
 	off int
 }
 
-var maskKeys = sync.Pool{New: func() any { return new(maskKeyGenerator) }}
+// NewMaskKeyGenerator 创建一个掩码生成器
+// Creates a mask key generator
+func NewMaskKeyGenerator() *MaskKeyGenerator { return new(MaskKeyGenerator) }
 
-// NewMaskKey 并发安全地生成掩码, RFC6455 要求掩码不可预测
-// generates a mask key, safe for concurrent use, RFC 6455 requires it to be unpredictable
-func NewMaskKey() (key [4]byte) {
-	var g = maskKeys.Get().(*maskKeyGenerator)
-	if g.off == 0 {
-		if _, err := rand.Read(g.buf[:]); err != nil {
+// NewMaskKey 生成一个掩码.
+// 非并发安全, 由所属连接串行调用. RFC6455 要求掩码不可预测.
+// Generates a mask key. It is not safe for concurrent use and is serialized by the
+// owning connection. RFC 6455 requires the mask key to be unpredictable.
+func (c *MaskKeyGenerator) NewMaskKey() (key [4]byte) {
+	if c.off == 0 {
+		if _, err := rand.Read(c.buf[:]); err != nil {
 			panic(err)
 		}
 	}
-	copy(key[:], g.buf[g.off:g.off+4])
-	g.off = (g.off + 4) % len(g.buf)
-	maskKeys.Put(g)
+	copy(key[:], c.buf[c.off:c.off+maskKeySize])
+	c.off = (c.off + maskKeySize) % maskKeyBufferSize
 	return key
 }
 
