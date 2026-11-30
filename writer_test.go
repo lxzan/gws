@@ -939,3 +939,74 @@ func TestConn_WriteFile(t *testing.T) {
 		assert.NoError(t, err)
 	})
 }
+
+func newTakeoverPeer(t *testing.T, serverHandler, clientHandler Event) (server, client *Conn) {
+	var pd = PermessageDeflate{Enabled: true, ServerContextTakeover: true, ClientContextTakeover: true}
+	var upgrader = NewUpgrader(serverHandler, &ServerOption{PermessageDeflate: pd})
+	var s, c = net.Pipe()
+	var ch = make(chan *Conn, 1)
+	go func() {
+		var br = bufio.NewReader(s)
+		r, err := http.ReadRequest(br)
+		if err != nil {
+			ch <- nil
+			return
+		}
+		socket, _ := upgrader.UpgradeFromConn(s, br, r)
+		ch <- socket
+	}()
+	client, _, err := NewClientFromConn(clientHandler, &ClientOption{
+		RequestHeader:     http.Header{"Host": []string{"localhost"}},
+		PermessageDeflate: pd,
+	}, c)
+	assert.NoError(t, err)
+	server = <-ch
+	assert.NotNil(t, server)
+	return server, client
+}
+
+func TestConn_ControlFrameCompressWindow(t *testing.T) {
+	var msg = `{"type":"price_update","symbol":"BTC-USD","bid":"97123.10","ask":"97124.55","volume":"1834.221","exchange":"example","sequence":1048576}`
+	var cases = []struct {
+		name    string
+		control func(socket *Conn) error
+	}{
+		{"none", func(socket *Conn) error { return nil }},
+		{"ping", func(socket *Conn) error { return socket.WritePing([]byte("0123456789")) }},
+		{"pong", func(socket *Conn) error { return socket.WritePong([]byte("0123456789")) }},
+	}
+	for _, item := range cases {
+		t.Run(item.name, func(t *testing.T) {
+			var as = assert.New(t)
+			var serverHandler = new(webSocketMocker)
+			var clientHandler = new(webSocketMocker)
+			var received = make(chan string, 2)
+			var closed = make(chan error, 1)
+			clientHandler.onMessage = func(socket *Conn, message *Message) {
+				received <- message.Data.String()
+			}
+			clientHandler.onClose = func(socket *Conn, err error) {
+				closed <- err
+			}
+			server, client := newTakeoverPeer(t, serverHandler, clientHandler)
+			go server.ReadLoop()
+			go client.ReadLoop()
+
+			as.NoError(server.WriteMessage(OpcodeBinary, []byte(msg)))
+			as.NoError(item.control(server))
+			as.NoError(server.WriteString(msg))
+			for i := 0; i < 2; i++ {
+				select {
+				case s := <-received:
+					as.Equal(msg, s)
+				case err := <-closed:
+					as.FailNow("connection closed", "%v", err)
+				case <-time.After(time.Second):
+					as.FailNow("timeout")
+				}
+			}
+			as.Equal(client.dpsWindow.dict, server.cpsWindow.dict)
+			_ = server.NetConn().Close()
+		})
+	}
+}
