@@ -2,6 +2,7 @@ package internal
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
@@ -9,6 +10,7 @@ import (
 	"net/url"
 	"reflect"
 	"strings"
+	"sync"
 	"unsafe"
 )
 
@@ -37,9 +39,26 @@ func ComputeAcceptKey(challengeKey string) string {
 	return base64.StdEncoding.EncodeToString(h.Sum(nil))
 }
 
-func NewMaskKey() [4]byte {
-	n := AlphabetNumeric.Uint32()
-	return [4]byte{byte(n), byte(n >> 8), byte(n >> 16), byte(n >> 24)}
+type maskKeyGenerator struct {
+	buf [512]byte
+	off int
+}
+
+var maskKeys = sync.Pool{New: func() any { return new(maskKeyGenerator) }}
+
+// NewMaskKey 并发安全地生成掩码, RFC6455 要求掩码不可预测
+// generates a mask key, safe for concurrent use, RFC 6455 requires it to be unpredictable
+func NewMaskKey() (key [4]byte) {
+	var g = maskKeys.Get().(*maskKeyGenerator)
+	if g.off == 0 {
+		if _, err := rand.Read(g.buf[:]); err != nil {
+			panic(err)
+		}
+	}
+	copy(key[:], g.buf[g.off:g.off+4])
+	g.off = (g.off + 4) % len(g.buf)
+	maskKeys.Put(g)
+	return key
 }
 
 // MethodExists

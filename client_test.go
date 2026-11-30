@@ -3,8 +3,11 @@ package gws
 import (
 	"crypto/tls"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -445,4 +448,35 @@ func TestNewClient_WriteRequest(t *testing.T) {
 
 		time.Sleep(100 * time.Millisecond)
 	})
+}
+
+func TestClient_RandomKeysIndependentOfMathRand(t *testing.T) {
+	maskKey := func() string {
+		rand.Seed(1)
+		var h = frameHeader{}
+		_, key := h.GenerateHeader(false, true, false, OpcodeText, 1)
+		return string(key)
+	}
+	assert.NotEqual(t, maskKey(), maskKey())
+
+	connMaskKey := func() string {
+		rand.Seed(1)
+		var conn = &Conn{conn: &benchConn{}, config: initClientOption(nil).getConfig()}
+		frame, err := conn.genFrame(OpcodeText, internal.Bytes([]byte("a")), frameConfig{fin: true})
+		assert.NoError(t, err)
+		return string(frame.Bytes()[2:6])
+	}
+	assert.NotEqual(t, connMaskKey(), connMaskKey())
+
+	var keys = make(chan string, 2)
+	var server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		keys <- r.Header.Get(internal.SecWebSocketKey.Key)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+	for i := 0; i < 2; i++ {
+		rand.Seed(1)
+		_, _, _ = NewClient(new(BuiltinEventHandler), &ClientOption{Addr: "ws" + strings.TrimPrefix(server.URL, "http")})
+	}
+	assert.NotEqual(t, <-keys, <-keys)
 }

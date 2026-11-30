@@ -288,3 +288,11 @@ func TestGetAddrFromURL(t *testing.T) {
 		assert.Equal(t, addr, "google.com:80")
 	})
 }
+
+func TestNewMaskKeyUnique(t *testing.T) {
+	var keys = make(map[[4]byte]struct{})
+	for i := 0; i < 1000; i++ {
+		keys[NewMaskKey()] = struct{}{}
+	}
+	assert.Greater(t, len(keys), 990)
+}
