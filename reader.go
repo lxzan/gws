@@ -182,10 +182,12 @@ func (c *Conn) readFrame() (msg *Message, err error) {
 }
 
 // 大 payload 的扩容倍数, 已分配内存最多为已接收数据的 payloadGrowFactor 倍.
-// 取 64 使默认 16MB 上限内的消息只扩容一次.
+// 取 8 时默认 16MB 上限内的消息最多扩容两次(256KB -> 2MB -> 16MB),
+// 限制对端只发送少量数据即可强制分配大块内存的放大效应.
 // Growth factor for large payloads, allocated memory is at most payloadGrowFactor times the received data.
-// 64 keeps messages within the default 16MB limit to a single reallocation.
-const payloadGrowFactor = 64
+// 8 keeps messages within the default 16MB limit to at most two reallocations (256KB -> 2MB -> 16MB),
+// bounding how much memory a peer can force us to allocate by sending only a small prefix.
+const payloadGrowFactor = 8
 
 // 读取大于 bufferThreshold 的 payload, 缓冲区按实际到达的数据扩容, 避免帧头声明的长度触发提前分配.
 // Reads a payload larger than bufferThreshold. The buffer grows as data arrives,
