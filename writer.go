@@ -134,7 +134,8 @@ func (c *Conn) doWrite(opcode Opcode, payload internal.Payload) error {
 		return err
 	}
 	err = internal.WriteN(c.conn, frame.Bytes())
-	if c.cpsWindow.enabled {
+	// Control frames are never compressed, so the peer's window does not see them.
+	if c.cpsWindow.enabled && opcode.isDataFrame() {
 		_, _ = payload.WriteTo(&c.cpsWindow)
 	}
 	binaryPool.Put(frame)
