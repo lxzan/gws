@@ -169,23 +169,30 @@ func (c *Upgrader) Upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error
 func (c *Upgrader) UpgradeFromConn(conn net.Conn, br *bufio.Reader, r *http.Request) (*Conn, error) {
 	socket, err := c.doUpgradeFromConn(conn, br, r)
 	if err != nil {
-		_ = c.writeErr(conn, err)
+		_ = c.writeErr(conn)
 		_ = conn.Close()
 	}
 	return socket, err
 }
 
+// 握手失败时回写的固定响应体.
+// 不拼接 err.Error(): http 解析器的错误会带上客户端发送的原始行, 回显给对端等于把
+// 攻击者输入(最大约 1MB 的请求头)再放大一遍. 详细原因通过 OnError 交给用户处理.
+// Fixed response body for a failed handshake. err.Error() is not echoed: http parser
+// errors embed the raw request line, so reflecting them would send attacker-controlled
+// bytes (up to the header limit) back to the peer. The detailed cause is reported to OnError.
+const httpErrBody = "gws: bad request"
+
 // 向客户端写入 HTTP 错误响应
 // Writes an HTTP error response to the client
-func (c *Upgrader) writeErr(conn net.Conn, err error) error {
-	var str = err.Error()
+func (c *Upgrader) writeErr(conn net.Conn) error {
 	var buf = binaryPool.Get(256)
 	buf.WriteString("HTTP/1.1 400 Bad Request\r\n")
 	buf.WriteString("Date: " + time.Now().Format(time.RFC1123) + "\r\n")
-	buf.WriteString("Content-Length: " + strconv.Itoa(len(str)) + "\r\n")
+	buf.WriteString("Content-Length: " + strconv.Itoa(len(httpErrBody)) + "\r\n")
 	buf.WriteString("Content-Type: text/plain; charset=utf-8\r\n")
 	buf.WriteString("\r\n")
-	buf.WriteString(str)
+	buf.WriteString(httpErrBody)
 	_, result := buf.WriteTo(conn)
 	binaryPool.Put(buf)
 	return result
@@ -399,7 +406,7 @@ func (c *Server) serveConn(conn net.Conn) {
 		// 尽力返回 400, 设置写超时避免被不读响应的客户端阻塞
 		// Best-effort 400 response, with a write deadline so non-reading clients cannot block us
 		_ = conn.SetWriteDeadline(time.Now().Add(c.option.HandshakeTimeout))
-		_ = c.upgrader.writeErr(conn, err)
+		_ = c.upgrader.writeErr(conn)
 		_ = conn.Close()
 		br.Reset(nil)
 		c.option.config.brPool.Put(br)

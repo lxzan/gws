@@ -454,7 +454,7 @@ func TestClient_RandomKeysIndependentOfMathRand(t *testing.T) {
 	maskKey := func() string {
 		rand.Seed(1)
 		var h = frameHeader{}
-		_, key := h.GenerateHeader(false, true, false, OpcodeText, 1, internal.NewMaskKeyGenerator())
+		_, key, _ := h.GenerateHeader(false, true, false, OpcodeText, 1, internal.NewMaskKeyGenerator())
 		return string(key)
 	}
 	assert.NotEqual(t, maskKey(), maskKey())

@@ -69,15 +69,15 @@ func NewMaskKeyGenerator() *MaskKeyGenerator { return new(MaskKeyGenerator) }
 // 非并发安全, 由所属连接串行调用. RFC6455 要求掩码不可预测.
 // Generates a mask key. It is not safe for concurrent use and is serialized by the
 // owning connection. RFC 6455 requires the mask key to be unpredictable.
-func (c *MaskKeyGenerator) NewMaskKey() (key [4]byte) {
+func (c *MaskKeyGenerator) NewMaskKey() (key [4]byte, err error) {
 	if c.off == 0 {
-		if _, err := rand.Read(c.buf[:]); err != nil {
-			panic(err)
+		if _, err = rand.Read(c.buf[:]); err != nil {
+			return key, err
 		}
 	}
 	copy(key[:], c.buf[c.off:c.off+maskKeySize])
 	c.off = (c.off + maskKeySize) % maskKeyBufferSize
-	return key
+	return key, nil
 }
 
 // MethodExists

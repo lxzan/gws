@@ -82,7 +82,8 @@ func TestFNV64(t *testing.T) {
 }
 
 func TestNewMaskKey(t *testing.T) {
-	var key = NewMaskKeyGenerator().NewMaskKey()
+	var key, err = NewMaskKeyGenerator().NewMaskKey()
+	assert.NoError(t, err)
 	assert.Equal(t, 4, len(key))
 }
 
@@ -294,7 +295,9 @@ func TestNewMaskKeyUnique(t *testing.T) {
 	var keys = make(map[[4]byte]struct{})
 	var generator = NewMaskKeyGenerator()
 	for i := 0; i < 1000; i++ {
-		keys[generator.NewMaskKey()] = struct{}{}
+		var key, err = generator.NewMaskKey()
+		assert.NoError(t, err)
+		keys[key] = struct{}{}
 	}
 	assert.Greater(t, len(keys), 990)
 }
@@ -316,7 +319,9 @@ func TestNewMaskKeyConcurrent(t *testing.T) {
 			var generator = NewMaskKeyGenerator()
 			var local = make([][4]byte, 0, perWorker)
 			for j := 0; j < perWorker; j++ {
-				local = append(local, generator.NewMaskKey())
+				var key, err = generator.NewMaskKey()
+				assert.NoError(t, err)
+				local = append(local, key)
 			}
 			mu.Lock()
 			for _, key := range local {

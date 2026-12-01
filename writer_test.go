@@ -31,7 +31,7 @@ func testWrite(c *Conn, fin bool, opcode Opcode, payload []byte) error {
 
 	var header = frameHeader{}
 	var n = len(payload)
-	headerLength, maskBytes := header.GenerateHeader(c.isServer, fin, useCompress, opcode, n, c.maskKeyGenerator)
+	headerLength, maskBytes, _ := header.GenerateHeader(c.isServer, fin, useCompress, opcode, n, c.maskKeyGenerator)
 	if !c.isServer {
 		internal.MaskXOR(payload, maskBytes)
 	}
@@ -394,10 +394,10 @@ func TestNewBroadcaster(t *testing.T) {
 	})
 }
 
-// Broadcast 在生成广播帧时会读写连接的压缩字典和掩码生成器, 必须持有 Conn.mu,
+// 客户端连接生成广播帧时会使用掩码生成器, 必须持有 Conn.mu,
 // 否则与同一连接上的其它写操作并发时会数据竞争.
-// Broadcast touches the connection's compression dictionary and mask key generator
-// while generating the frame, so it must hold Conn.mu.
+// A client connection uses its mask key generator while generating a broadcast frame, so it
+// must hold Conn.mu, otherwise it races with other writes on the same connection.
 func TestBroadcaster_GeneratesUnderConnLock(t *testing.T) {
 	var conn = &Conn{
 		conn:             &benchConn{},
@@ -425,6 +425,35 @@ func TestBroadcaster_GeneratesUnderConnLock(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Broadcast did not return after the lock was released")
 	}
+	_ = broadcaster.Close()
+}
+
+func TestBroadcaster_ServerDoesNotBlockOnConnLock(t *testing.T) {
+	// 服务端生成广播帧时不读写连接的压缩字典和掩码生成器, 因此不应获取 Conn.mu:
+	// 否则某条慢连接正在写(长期持有 mu)时, sync.Once 会让整个广播被它阻塞.
+	// Server connections do not touch the connection dictionary or mask key generator while
+	// generating a broadcast frame, so they must not take Conn.mu: otherwise a slow write on
+	// one connection would block the whole broadcast through sync.Once.
+	var conn = &Conn{
+		isServer:   true,
+		conn:       &benchConn{},
+		config:     initServerOption(nil).getConfig(),
+		writeQueue: workerQueue{maxConcurrency: 1},
+	}
+	var broadcaster = NewBroadcaster(OpcodeText, []byte("hello"))
+
+	conn.mu.Lock()
+	var done = make(chan error, 1)
+	go func() { done <- broadcaster.Broadcast(conn, nil) }()
+
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+	case <-time.After(time.Second):
+		conn.mu.Unlock()
+		t.Fatal("Broadcast blocked on Conn.mu for a server connection")
+	}
+	conn.mu.Unlock()
 	_ = broadcaster.Close()
 }
 

@@ -214,9 +214,11 @@ func (c *frameHeader) SetMaskKey(offset int, key [4]byte) {
 
 // GenerateHeader 生成帧头.
 // 客户端帧需要提供掩码生成器(通常为 Conn.maskKeyGenerator), 服务端帧不会加掩码, 可以传 nil.
+// 掩码生成失败(如系统熵源不可用)时返回错误, 由调用方上抛.
 // Generates a frame header. Client frames require a mask key generator (usually
 // Conn.maskKeyGenerator); server frames are never masked, so nil is accepted.
-func (c *frameHeader) GenerateHeader(isServer bool, fin bool, compress bool, opcode Opcode, length int, maskKeys *internal.MaskKeyGenerator) (headerLength int, maskBytes []byte) {
+// A mask key generation failure (e.g. unavailable system entropy) is returned to the caller.
+func (c *frameHeader) GenerateHeader(isServer bool, fin bool, compress bool, opcode Opcode, length int, maskKeys *internal.MaskKeyGenerator) (headerLength int, maskBytes []byte, err error) {
 	headerLength = 2
 	var b0 = uint8(opcode)
 	if fin {
@@ -229,13 +231,19 @@ func (c *frameHeader) GenerateHeader(isServer bool, fin bool, compress bool, opc
 	headerLength += c.SetLength(uint64(length))
 
 	if !isServer {
+		if maskKeys == nil {
+			return 0, nil, errors.New("gws: missing mask key generator")
+		}
 		(*c)[1] |= 128
-		maskKey := maskKeys.NewMaskKey()
+		var maskKey [4]byte
+		if maskKey, err = maskKeys.NewMaskKey(); err != nil {
+			return 0, nil, err
+		}
 		copy((*c)[headerLength:headerLength+4], maskKey[:])
 		maskBytes = (*c)[headerLength : headerLength+4]
 		headerLength += 4
 	}
-	return
+	return headerLength, maskBytes, nil
 }
 
 // Parse 解析完整协议头, 最多14字节, 返回payload长度

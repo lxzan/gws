@@ -515,6 +515,30 @@ func TestServer_RunListenerHandshakeLimits(t *testing.T) {
 		assert.True(t, bytes.HasPrefix(response, []byte("HTTP/1.1 400 Bad Request")), "unexpected response: %q", response)
 	})
 
+	t.Run("malformed header is not echoed back", func(t *testing.T) {
+		// http 解析器的错误会带上客户端发送的原始行, 400 响应体不能回显它,
+		// 否则攻击者可以把 1MB 的坏请求头变成 1MB 的响应/日志.
+		// Parser errors embed the raw request line; the 400 body must not reflect it,
+		// otherwise a 1MB bad header turns into a 1MB response and log line.
+		listener, _ := start(t, 10*time.Second)
+		defer listener.Close()
+		conn, err := net.Dial("tcp", listener.Addr().String())
+		assert.NoError(t, err)
+		defer conn.Close()
+
+		var junk = bytes.Repeat([]byte("a"), 4096)
+		_, _ = conn.Write([]byte("GET / HTTP/1.1\r\n"))
+		_, _ = conn.Write(junk)
+		_, _ = conn.Write([]byte("\r\n\r\n"))
+
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		response, err := io.ReadAll(conn)
+		assert.NoError(t, err)
+		assert.True(t, bytes.HasPrefix(response, []byte("HTTP/1.1 400 Bad Request")), "unexpected response: %q", response)
+		assert.Contains(t, string(response), "gws: bad request")
+		assert.False(t, bytes.Contains(response, junk), "the 400 response echoed request bytes")
+	})
+
 	t.Run("frame pipelined with request", func(t *testing.T) {
 		var received = make(chan string, 1)
 		var handler = &webSocketMocker{}
@@ -530,7 +554,7 @@ func TestServer_RunListenerHandshakeLimits(t *testing.T) {
 		defer conn.Close()
 		var payload = []byte("hello")
 		var h = frameHeader{}
-		n, key := h.GenerateHeader(false, true, false, OpcodeText, len(payload), internal.NewMaskKeyGenerator())
+		n, key, _ := h.GenerateHeader(false, true, false, OpcodeText, len(payload), internal.NewMaskKeyGenerator())
 		internal.MaskXOR(payload, key)
 		var request = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
 			"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"

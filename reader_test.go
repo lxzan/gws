@@ -462,6 +462,19 @@ func TestConn_ReadMessage(t *testing.T) {
 	})
 }
 
+func TestGenerateHeaderRequiresMaskKeyGenerator(t *testing.T) {
+	var header = frameHeader{}
+	// 客户端帧缺少掩码生成器时应返回错误, 而不是在写路径上空指针 panic
+	// A client frame without a mask key generator must report an error instead of panicking
+	_, _, err := header.GenerateHeader(false, true, false, OpcodeText, 1, nil)
+	assert.EqualError(t, err, "gws: missing mask key generator")
+
+	// 服务端帧不需要掩码生成器
+	// Server frames do not need a mask key generator
+	_, _, err = header.GenerateHeader(true, true, false, OpcodeText, 1, nil)
+	assert.NoError(t, err)
+}
+
 func TestReadFrame_LargeDeclaredLengthDoesNotPreallocate(t *testing.T) {
 	const declared = 8 << 20
 

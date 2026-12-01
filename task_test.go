@@ -205,7 +205,7 @@ func TestConn_WriteAsync(t *testing.T) {
 
 		{
 			var fh = frameHeader{}
-			var n, _ = fh.GenerateHeader(true, true, false, OpcodeText, 0, nil)
+			var n, _, _ = fh.GenerateHeader(true, true, false, OpcodeText, 0, nil)
 			go func() { client.conn.Write(fh[:n]) }()
 		}
 

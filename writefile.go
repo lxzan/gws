@@ -119,7 +119,10 @@ func (c *Conn) writeFileFrame(opcode Opcode, index int, eof bool, p []byte) erro
 	}
 
 	header := frameHeader{}
-	headerLength, maskBytes := header.GenerateHeader(c.isServer, eof, false, opcode, len(p), c.maskKeyGenerator)
+	headerLength, maskBytes, err := header.GenerateHeader(c.isServer, eof, false, opcode, len(p), c.maskKeyGenerator)
+	if err != nil {
+		return err
+	}
 	if !c.isServer {
 		internal.MaskXOR(p, maskBytes)
 	}
