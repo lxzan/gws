@@ -125,12 +125,20 @@ func (c *Conn) readFrame() (msg *Message, err error) {
 
 	var compressed = c.pd.Enabled && c.fh.GetRSV1()
 	var fin = c.fh.GetFIN()
-	var buf = binaryPool.Get(contentLength + len(flateTail))
-	var p = buf.Bytes()[:contentLength]
-
-	if err := internal.ReadN(c.br, p); err != nil {
-		binaryPool.Put(buf)
-		return nil, err
+	var buf *bytes.Buffer
+	var p []byte
+	if contentLength <= int(bufferThreshold) {
+		buf = binaryPool.Get(contentLength + len(flateTail))
+		p = buf.Bytes()[:contentLength]
+		if err := internal.ReadN(c.br, p); err != nil {
+			binaryPool.Put(buf)
+			return nil, err
+		}
+	} else {
+		if buf, err = c.readLargePayload(contentLength); err != nil {
+			return nil, err
+		}
+		p = buf.Bytes()
 	}
 	if maskEnabled {
 		internal.MaskXOR(p, c.fh.GetMaskKey())
@@ -171,6 +179,36 @@ func (c *Conn) readFrame() (msg *Message, err error) {
 	msg = &Message{Opcode: c.continuationFrame.opcode, Data: c.continuationFrame.buffer, compressed: c.continuationFrame.compressed}
 	c.continuationFrame.reset()
 	return msg, nil
+}
+
+// 大 payload 的扩容倍数, 已分配内存最多为已接收数据的 payloadGrowFactor 倍.
+// 取 8 使放大效应有界: 只收到 256KB 时最多分配 2MB, 之后按已接收的数据继续增长, 且不超过帧声明的长度.
+// Growth factor for large payloads, allocated memory is at most payloadGrowFactor times the received data.
+// 8 bounds the amplification: a 256KB prefix allocates at most 2MB, and later growth follows the
+// received data without ever exceeding the declared frame length.
+const payloadGrowFactor = 8
+
+// 读取大于 bufferThreshold 的 payload, 缓冲区按实际到达的数据扩容, 避免帧头声明的长度触发提前分配.
+// Reads a payload larger than bufferThreshold. The buffer grows as data arrives,
+// so a declared frame length alone cannot force a large allocation.
+func (c *Conn) readLargePayload(n int) (*bytes.Buffer, error) {
+	var buf = binaryPool.Get(int(bufferThreshold))
+	var p = buf.Bytes()[:0]
+	for len(p) < n {
+		if len(p) == cap(p) {
+			var next = make([]byte, len(p), internal.Min(n, payloadGrowFactor*len(p))+len(flateTail))
+			copy(next, p)
+			binaryPool.Put(buf)
+			buf, p = nil, next
+		}
+		var end = internal.Min(n, cap(p))
+		if err := internal.ReadN(c.br, p[len(p):end]); err != nil {
+			binaryPool.Put(buf)
+			return nil, err
+		}
+		p = p[:end]
+	}
+	return bytes.NewBuffer(p), nil
 }
 
 func (c *Conn) readDataFrameHeader(expectContinuation bool) (*frameHeader, int, error) {

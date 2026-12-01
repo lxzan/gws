@@ -29,8 +29,9 @@ func BenchmarkConn_WriteMessage(b *testing.B) {
 	b.Run("compress disabled", func(b *testing.B) {
 		var upgrader = NewUpgrader(&BuiltinEventHandler{}, nil)
 		var conn = &Conn{
-			conn:   &benchConn{},
-			config: upgrader.option.getConfig(),
+			conn:             &benchConn{},
+			config:           upgrader.option.getConfig(),
+			maskKeyGenerator: internal.NewMaskKeyGenerator(),
 		}
 		for i := 0; i < b.N; i++ {
 			_ = conn.WriteMessage(OpcodeText, githubData)
@@ -46,10 +47,11 @@ func BenchmarkConn_WriteMessage(b *testing.B) {
 		})
 		var config = upgrader.option.getConfig()
 		var conn = &Conn{
-			conn:     &benchConn{},
-			pd:       PermessageDeflate{Enabled: true},
-			config:   config,
-			deflater: upgrader.deflaterPool.Select(),
+			conn:             &benchConn{},
+			pd:               PermessageDeflate{Enabled: true},
+			config:           config,
+			deflater:         upgrader.deflaterPool.Select(),
+			maskKeyGenerator: internal.NewMaskKeyGenerator(),
 		}
 		for i := 0; i < b.N; i++ {
 			_ = conn.WriteMessage(OpcodeText, githubData)
@@ -64,9 +66,10 @@ func BenchmarkConn_ReadMessage(b *testing.B) {
 	b.Run("compress disabled", func(b *testing.B) {
 		var upgrader = NewUpgrader(handler, nil)
 		var conn1 = &Conn{
-			isServer: false,
-			conn:     &benchConn{},
-			config:   upgrader.option.getConfig(),
+			isServer:         false,
+			maskKeyGenerator: internal.NewMaskKeyGenerator(),
+			conn:             &benchConn{},
+			config:           upgrader.option.getConfig(),
 		}
 		var buf, _ = conn1.genFrame(OpcodeText, internal.Bytes(githubData), frameConfig{
 			fin:           true,
@@ -96,11 +99,12 @@ func BenchmarkConn_ReadMessage(b *testing.B) {
 		})
 		var config = upgrader.option.getConfig()
 		var conn1 = &Conn{
-			isServer: false,
-			conn:     &benchConn{},
-			pd:       upgrader.option.PermessageDeflate,
-			config:   config,
-			deflater: new(deflater),
+			isServer:         false,
+			maskKeyGenerator: internal.NewMaskKeyGenerator(),
+			conn:             &benchConn{},
+			pd:               upgrader.option.PermessageDeflate,
+			config:           config,
+			deflater:         new(deflater),
 		}
 		conn1.deflater.initialize(false, conn1.pd, config.ReadMaxPayloadSize)
 		var buf, _ = conn1.genFrame(OpcodeText, internal.Bytes(githubData), frameConfig{

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -153,7 +154,14 @@ func (c *Upgrader) Upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error
 	if err != nil {
 		return nil, err
 	}
-	return c.UpgradeFromConn(netConn, br, r)
+	socket, err := c.UpgradeFromConn(netConn, br, r)
+	if err != nil {
+		// 升级失败时连接已被关闭, 回收读取缓冲区
+		// The connection has already been closed on failure, reclaim the read buffer
+		br.Reset(nil)
+		c.option.config.brPool.Put(br)
+	}
+	return socket, err
 }
 
 // UpgradeFromConn 从现有的网络连接升级到 WebSocket 连接
@@ -161,23 +169,30 @@ func (c *Upgrader) Upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error
 func (c *Upgrader) UpgradeFromConn(conn net.Conn, br *bufio.Reader, r *http.Request) (*Conn, error) {
 	socket, err := c.doUpgradeFromConn(conn, br, r)
 	if err != nil {
-		_ = c.writeErr(conn, err)
+		_ = c.writeErr(conn)
 		_ = conn.Close()
 	}
 	return socket, err
 }
 
+// 握手失败时回写的固定响应体.
+// 不拼接 err.Error(): http 解析器的错误会带上客户端发送的原始行, 回显给对端等于把
+// 攻击者输入(最大约 1MB 的请求头)再放大一遍. 详细原因通过 OnError 交给用户处理.
+// Fixed response body for a failed handshake. err.Error() is not echoed: http parser
+// errors embed the raw request line, so reflecting them would send attacker-controlled
+// bytes (up to the header limit) back to the peer. The detailed cause is reported to OnError.
+const httpErrBody = "gws: bad request"
+
 // 向客户端写入 HTTP 错误响应
 // Writes an HTTP error response to the client
-func (c *Upgrader) writeErr(conn net.Conn, err error) error {
-	var str = err.Error()
+func (c *Upgrader) writeErr(conn net.Conn) error {
 	var buf = binaryPool.Get(256)
 	buf.WriteString("HTTP/1.1 400 Bad Request\r\n")
 	buf.WriteString("Date: " + time.Now().Format(time.RFC1123) + "\r\n")
-	buf.WriteString("Content-Length: " + strconv.Itoa(len(str)) + "\r\n")
+	buf.WriteString("Content-Length: " + strconv.Itoa(len(httpErrBody)) + "\r\n")
 	buf.WriteString("Content-Type: text/plain; charset=utf-8\r\n")
 	buf.WriteString("\r\n")
-	buf.WriteString(str)
+	buf.WriteString(httpErrBody)
 	_, result := buf.WriteTo(conn)
 	binaryPool.Put(buf)
 	return result
@@ -289,6 +304,10 @@ func NewServer(eventHandler Event, option *ServerOption) *Server {
 		socket, err := c.GetUpgrader().UpgradeFromConn(conn, br, r)
 		if err != nil {
 			c.OnError(conn, err)
+			// 升级失败时连接已被关闭, 回收读取缓冲区
+			// The connection has been closed on failure, reclaim the read buffer
+			br.Reset(nil)
+			c.option.config.brPool.Put(br)
 		} else {
 			socket.ReadLoop()
 		}
@@ -339,21 +358,91 @@ func (c *Server) RunTLS(addr string, certFile, keyFile string) error {
 func (c *Server) RunListener(listener net.Listener) error {
 	defer listener.Close()
 
+	var delay time.Duration
 	for {
 		netConn, err := listener.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
+				return err
+			}
 			c.OnError(netConn, err)
+			delay = internal.SelectValue(delay == 0, 5*time.Millisecond, 2*delay)
+			if delay > time.Second {
+				delay = time.Second
+			}
+			time.Sleep(delay)
 			continue
 		}
+		delay = 0
 
-		go func(conn net.Conn) {
-			br := c.option.config.brPool.Get()
-			br.Reset(conn)
-			if r, err := http.ReadRequest(br); err != nil {
-				c.OnError(conn, err)
-			} else {
-				c.OnRequest(conn, br, r)
-			}
-		}(netConn)
+		go c.serveConn(netConn)
 	}
 }
+
+// 读取握手请求, 读取过程受 HandshakeTimeout 和请求头大小限制
+// Reads the handshake request, bounded by HandshakeTimeout and a header size limit
+func (c *Server) serveConn(conn net.Conn) {
+	var hr = &handshakeReader{r: conn, n: http.DefaultMaxHeaderBytes}
+	var br = c.option.config.brPool.Get()
+	br.Reset(hr)
+
+	err := conn.SetReadDeadline(time.Now().Add(c.option.HandshakeTimeout))
+	var r *http.Request
+	if err == nil {
+		r, err = http.ReadRequest(br)
+		// 截断点落在 CRLF 边界时 http 可能返回 malformed MIME header, 此时限制器已被读满,
+		// 仍应归类为请求头超限, 便于 OnError 侧统一处理.
+		// The parser may report a malformed MIME header when the cut lands on a CRLF boundary;
+		// an exhausted limiter means the header was too large, so normalize the error.
+		if err != nil && hr.exhausted() {
+			err = ErrHandshakeHeaderTooLarge
+		}
+	}
+	if err == nil {
+		err = conn.SetReadDeadline(time.Time{})
+	}
+	if err != nil {
+		c.OnError(conn, err)
+		// 尽力返回 400, 设置写超时避免被不读响应的客户端阻塞
+		// Best-effort 400 response, with a write deadline so non-reading clients cannot block us
+		_ = conn.SetWriteDeadline(time.Now().Add(c.option.HandshakeTimeout))
+		_ = c.upgrader.writeErr(conn)
+		_ = conn.Close()
+		br.Reset(nil)
+		c.option.config.brPool.Put(br)
+		return
+	}
+
+	if br.Buffered() == 0 {
+		br.Reset(conn)
+	} else {
+		hr.n = -1
+	}
+	c.OnRequest(conn, br, r)
+}
+
+// 限制握手请求的读取字节数, n < 0 表示不限制
+// Limits the bytes read for the handshake request, n < 0 means unlimited
+type handshakeReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *handshakeReader) Read(p []byte) (int, error) {
+	if c.n < 0 {
+		return c.r.Read(p)
+	}
+	if c.n == 0 {
+		return 0, ErrHandshakeHeaderTooLarge
+	}
+	if int64(len(p)) > c.n {
+		p = p[:c.n]
+	}
+	n, err := c.r.Read(p)
+	c.n -= int64(n)
+	return n, err
+}
+
+// exhausted 报告读取上限是否已被耗尽
+// Reports whether the read limit has been exhausted
+func (c *handshakeReader) exhausted() bool { return c.n == 0 }

@@ -6,7 +6,9 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -340,7 +342,7 @@ func TestFrameHeader_Parse(t *testing.T) {
 		s, c := net.Pipe()
 		go func() {
 			h := frameHeader{}
-			h.GenerateHeader(false, true, false, OpcodeText, 500)
+			h.GenerateHeader(false, true, false, OpcodeText, 500, internal.NewMaskKeyGenerator())
 			c.Write(h[:2])
 			c.Close()
 		}()
@@ -355,7 +357,7 @@ func TestFrameHeader_Parse(t *testing.T) {
 		s, c := net.Pipe()
 		go func() {
 			h := frameHeader{}
-			h.GenerateHeader(false, true, false, OpcodeText, 1024*1024)
+			h.GenerateHeader(false, true, false, OpcodeText, 1024*1024, internal.NewMaskKeyGenerator())
 			c.Write(h[:2])
 			c.Close()
 		}()
@@ -370,7 +372,7 @@ func TestFrameHeader_Parse(t *testing.T) {
 		s, c := net.Pipe()
 		go func() {
 			h := frameHeader{}
-			h.GenerateHeader(false, true, false, OpcodeText, 1024*1024)
+			h.GenerateHeader(false, true, false, OpcodeText, 1024*1024, internal.NewMaskKeyGenerator())
 			c.Write(h[:10])
 			c.Close()
 		}()
@@ -385,7 +387,7 @@ func TestFrameHeader_Parse(t *testing.T) {
 		s, c := net.Pipe()
 		go func() {
 			h := frameHeader{}
-			h.GenerateHeader(true, true, false, OpcodeText, 0)
+			h.GenerateHeader(true, true, false, OpcodeText, 0, nil)
 			h[1] = 127
 			binary.BigEndian.PutUint64(h[2:10], 0x8000000000000001)
 			c.Write(h[:10])
@@ -457,5 +459,69 @@ func TestConn_ReadMessage(t *testing.T) {
 		})
 		assert.NoError(t, err)
 		client.ReadLoop()
+	})
+}
+
+func TestGenerateHeaderRequiresMaskKeyGenerator(t *testing.T) {
+	var header = frameHeader{}
+	// 客户端帧缺少掩码生成器时应返回错误, 而不是在写路径上空指针 panic
+	// A client frame without a mask key generator must report an error instead of panicking
+	_, _, err := header.GenerateHeader(false, true, false, OpcodeText, 1, nil)
+	assert.EqualError(t, err, "gws: missing mask key generator")
+
+	// 服务端帧不需要掩码生成器
+	// Server frames do not need a mask key generator
+	_, _, err = header.GenerateHeader(true, true, false, OpcodeText, 1, nil)
+	assert.NoError(t, err)
+}
+
+func TestReadFrame_LargeDeclaredLengthDoesNotPreallocate(t *testing.T) {
+	const declared = 8 << 20
+
+	header := func(b0 byte) []byte {
+		var h = make([]byte, 14)
+		h[0], h[1] = b0, 0xFF
+		binary.BigEndian.PutUint64(h[2:10], declared)
+		return append(h, make([]byte, 16)...)
+	}
+
+	allocated := func(read func(server *Conn) error, frame []byte, deflate bool) uint64 {
+		// 显式指定上限, 使本用例不依赖默认的 ReadMaxPayloadSize 取值.
+		var serverOption = &ServerOption{
+			PermessageDeflate:  PermessageDeflate{Enabled: deflate},
+			ReadMaxPayloadSize: declared,
+		}
+		var clientOption = &ClientOption{PermessageDeflate: PermessageDeflate{Enabled: deflate}}
+		server, client := newPeer(new(BuiltinEventHandler), serverOption, new(BuiltinEventHandler), clientOption)
+		go func() {
+			_, _ = client.NetConn().Write(frame)
+			_ = client.NetConn().Close()
+		}()
+
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		assert.Error(t, read(server))
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+
+	t.Run("readFrame", func(t *testing.T) {
+		n := allocated(func(server *Conn) error {
+			_, err := server.readFrame()
+			return err
+		}, header(0x82), false)
+		assert.Less(t, n, uint64(declared/4))
+	})
+
+	t.Run("NextReader compressed", func(t *testing.T) {
+		n := allocated(func(server *Conn) error {
+			_, r, err := server.NextReader()
+			if err != nil {
+				return err
+			}
+			_, err = io.ReadAll(r)
+			return err
+		}, header(0xC2), true)
+		assert.Less(t, n, uint64(declared/4))
 	})
 }

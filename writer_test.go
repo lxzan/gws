@@ -31,7 +31,7 @@ func testWrite(c *Conn, fin bool, opcode Opcode, payload []byte) error {
 
 	var header = frameHeader{}
 	var n = len(payload)
-	headerLength, maskBytes := header.GenerateHeader(c.isServer, fin, useCompress, opcode, n)
+	headerLength, maskBytes, _ := header.GenerateHeader(c.isServer, fin, useCompress, opcode, n, c.maskKeyGenerator)
 	if !c.isServer {
 		internal.MaskXOR(payload, maskBytes)
 	}
@@ -392,6 +392,69 @@ func TestNewBroadcaster(t *testing.T) {
 		_ = broadcaster.Broadcast(server, nil)
 		wg.Wait()
 	})
+}
+
+// 客户端连接生成广播帧时会使用掩码生成器, 必须持有 Conn.mu,
+// 否则与同一连接上的其它写操作并发时会数据竞争.
+// A client connection uses its mask key generator while generating a broadcast frame, so it
+// must hold Conn.mu, otherwise it races with other writes on the same connection.
+func TestBroadcaster_GeneratesUnderConnLock(t *testing.T) {
+	var conn = &Conn{
+		conn:             &benchConn{},
+		config:           initClientOption(nil).getConfig(),
+		maskKeyGenerator: internal.NewMaskKeyGenerator(),
+		writeQueue:       workerQueue{maxConcurrency: 1},
+	}
+	var broadcaster = NewBroadcaster(OpcodeText, []byte("hello"))
+
+	conn.mu.Lock()
+	var done = make(chan error, 1)
+	go func() { done <- broadcaster.Broadcast(conn, nil) }()
+
+	select {
+	case err := <-done:
+		conn.mu.Unlock()
+		t.Fatalf("Broadcast generated the frame without holding Conn.mu: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	conn.mu.Unlock()
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Broadcast did not return after the lock was released")
+	}
+	_ = broadcaster.Close()
+}
+
+func TestBroadcaster_ServerDoesNotBlockOnConnLock(t *testing.T) {
+	// 服务端生成广播帧时不读写连接的压缩字典和掩码生成器, 因此不应获取 Conn.mu:
+	// 否则某条慢连接正在写(长期持有 mu)时, sync.Once 会让整个广播被它阻塞.
+	// Server connections do not touch the connection dictionary or mask key generator while
+	// generating a broadcast frame, so they must not take Conn.mu: otherwise a slow write on
+	// one connection would block the whole broadcast through sync.Once.
+	var conn = &Conn{
+		isServer:   true,
+		conn:       &benchConn{},
+		config:     initServerOption(nil).getConfig(),
+		writeQueue: workerQueue{maxConcurrency: 1},
+	}
+	var broadcaster = NewBroadcaster(OpcodeText, []byte("hello"))
+
+	conn.mu.Lock()
+	var done = make(chan error, 1)
+	go func() { done <- broadcaster.Broadcast(conn, nil) }()
+
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+	case <-time.After(time.Second):
+		conn.mu.Unlock()
+		t.Fatal("Broadcast blocked on Conn.mu for a server connection")
+	}
+	conn.mu.Unlock()
+	_ = broadcaster.Close()
 }
 
 func TestBroadcaster_BroadcastCallback(t *testing.T) {
@@ -938,4 +1001,115 @@ func TestConn_WriteFile(t *testing.T) {
 		var err = fw.Flush()
 		assert.NoError(t, err)
 	})
+}
+
+func newTakeoverPeer(t *testing.T, serverHandler, clientHandler Event) (server, client *Conn) {
+	var pd = PermessageDeflate{Enabled: true, ServerContextTakeover: true, ClientContextTakeover: true}
+	var upgrader = NewUpgrader(serverHandler, &ServerOption{PermessageDeflate: pd})
+	var s, c = net.Pipe()
+	var ch = make(chan *Conn, 1)
+	go func() {
+		var br = bufio.NewReader(s)
+		r, err := http.ReadRequest(br)
+		if err != nil {
+			ch <- nil
+			return
+		}
+		socket, _ := upgrader.UpgradeFromConn(s, br, r)
+		ch <- socket
+	}()
+	client, _, err := NewClientFromConn(clientHandler, &ClientOption{
+		RequestHeader:     http.Header{"Host": []string{"localhost"}},
+		PermessageDeflate: pd,
+	}, c)
+	assert.NoError(t, err)
+	server = <-ch
+	assert.NotNil(t, server)
+	return server, client
+}
+
+func TestConn_ControlFrameCompressWindow(t *testing.T) {
+	var msg = `{"type":"price_update","symbol":"BTC-USD","bid":"97123.10","ask":"97124.55","volume":"1834.221","exchange":"example","sequence":1048576}`
+	var cases = []struct {
+		name    string
+		control func(socket *Conn) error
+	}{
+		{"none", func(socket *Conn) error { return nil }},
+		{"ping", func(socket *Conn) error { return socket.WritePing([]byte("0123456789")) }},
+		{"pong", func(socket *Conn) error { return socket.WritePong([]byte("0123456789")) }},
+	}
+	for _, item := range cases {
+		t.Run(item.name, func(t *testing.T) {
+			var as = assert.New(t)
+			var serverHandler = new(webSocketMocker)
+			var clientHandler = new(webSocketMocker)
+			var received = make(chan string, 2)
+			var closed = make(chan error, 1)
+			clientHandler.onMessage = func(socket *Conn, message *Message) {
+				received <- message.Data.String()
+			}
+			clientHandler.onClose = func(socket *Conn, err error) {
+				closed <- err
+			}
+			server, client := newTakeoverPeer(t, serverHandler, clientHandler)
+			go server.ReadLoop()
+			go client.ReadLoop()
+
+			as.NoError(server.WriteMessage(OpcodeBinary, []byte(msg)))
+			as.NoError(item.control(server))
+			as.NoError(server.WriteString(msg))
+			for i := 0; i < 2; i++ {
+				select {
+				case s := <-received:
+					as.Equal(msg, s)
+				case err := <-closed:
+					as.FailNow("connection closed", "%v", err)
+				case <-time.After(time.Second):
+					as.FailNow("timeout")
+				}
+			}
+			as.Equal(client.dpsWindow.dict, server.cpsWindow.dict)
+			_ = server.NetConn().Close()
+		})
+	}
+}
+
+// 广播控制帧走的是 Broadcaster.writeFrame, 同样不能写入压缩窗口,
+// 否则窗口内容与对端的解压窗口不一致.
+// Control frames sent through Broadcaster must not enter the compression window either,
+// otherwise the window desynchronizes from the peer's decompression window.
+func TestBroadcaster_ControlFrameCompressWindow(t *testing.T) {
+	var cases = []struct {
+		name   string
+		opcode Opcode
+	}{
+		{"ping", OpcodePing},
+		{"pong", OpcodePong},
+	}
+	for _, item := range cases {
+		t.Run(item.name, func(t *testing.T) {
+			var as = assert.New(t)
+			server, client := newTakeoverPeer(t, new(webSocketMocker), new(webSocketMocker))
+			t.Cleanup(func() {
+				_ = server.NetConn().Close()
+				_ = client.NetConn().Close()
+			})
+			go client.ReadLoop()
+
+			var done = make(chan error, 1)
+			var broadcaster = NewBroadcaster(item.opcode, []byte("0123456789"))
+			as.NoError(broadcaster.Broadcast(server, func(err error) { done <- err }))
+			broadcaster.Close()
+			select {
+			case err := <-done:
+				as.NoError(err)
+			case <-time.After(time.Second):
+				as.FailNow("broadcast callback was not invoked")
+			}
+
+			// 控制帧不参与压缩, 不应出现在压缩窗口中
+			as.Empty(server.cpsWindow.dict)
+			as.True(server.cpsWindow.enabled)
+		})
+	}
 }

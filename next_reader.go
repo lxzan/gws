@@ -330,7 +330,7 @@ func (c *messageReader) drainCompressedInput() error {
 
 func (c *messageReader) fillCompressedOutput() error {
 	if c.compressedBuf == nil {
-		c.compressedBuf = binaryPool.Get(c.framePayload + len(flateTail))
+		c.compressedBuf = binaryPool.Get(internal.Min(c.framePayload, int(bufferThreshold)) + len(flateTail))
 	}
 	var tmp *bytes.Buffer
 	defer func() {
@@ -377,7 +377,7 @@ func (c *messageReader) fillCompressedOutput() error {
 		if err := c.trackPayload(chunk); err != nil {
 			return err
 		}
-		c.compressedBuf = growNextReaderBuffer(c.compressedBuf, len(chunk))
+		c.compressedBuf = growNextReaderBuffer(c.compressedBuf, len(chunk), c.framePayload)
 		_, _ = c.compressedBuf.Write(chunk)
 		c.framePayload -= len(chunk)
 	}
@@ -443,11 +443,13 @@ func normalizeReadError(err error) error {
 	return internal.NewError(internal.CloseInternalErr, err)
 }
 
-func growNextReaderBuffer(buf *bytes.Buffer, n int) *bytes.Buffer {
-	if n <= 0 || buf.Cap() >= buf.Len()+n+len(flateTail) {
+func growNextReaderBuffer(buf *bytes.Buffer, n int, remaining int) *bytes.Buffer {
+	var need = buf.Len() + n + len(flateTail)
+	if n <= 0 || buf.Cap() >= need {
 		return buf
 	}
-	next := binaryPool.Get(buf.Len() + n + len(flateTail))
+	var size = internal.Max(need, internal.Min(buf.Len()+remaining+len(flateTail), payloadGrowFactor*buf.Len()))
+	next := binaryPool.Get(size)
 	_, _ = next.Write(buf.Bytes())
 	binaryPool.Put(buf)
 	return next

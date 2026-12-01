@@ -134,7 +134,8 @@ func (c *Conn) doWrite(opcode Opcode, payload internal.Payload) error {
 		return err
 	}
 	err = internal.WriteN(c.conn, frame.Bytes())
-	if c.cpsWindow.enabled {
+	// Control frames are never compressed, so the peer's window does not see them.
+	if c.cpsWindow.enabled && opcode.isDataFrame() {
 		_, _ = payload.WriteTo(&c.cpsWindow)
 	}
 	binaryPool.Put(frame)
@@ -180,7 +181,11 @@ func (c *Conn) genFrame(opcode Opcode, payload internal.Payload, cfg frameConfig
 	}
 
 	var header = frameHeader{}
-	headerLength, maskBytes := header.GenerateHeader(c.isServer, cfg.fin, false, opcode, n)
+	headerLength, maskBytes, err := header.GenerateHeader(c.isServer, cfg.fin, false, opcode, n, c.maskKeyGenerator)
+	if err != nil {
+		binaryPool.Put(buf)
+		return nil, err
+	}
 	payload.WriteToBuffer(buf)
 	var contents = buf.Bytes()
 	if !c.isServer {
@@ -195,17 +200,30 @@ func (c *Conn) genFrame(opcode Opcode, payload internal.Payload, cfg frameConfig
 // 压缩数据并生成帧
 // Compresses the data and generates the frame
 func (c *Conn) compressData(opcode Opcode, payload internal.Payload, buf *bytes.Buffer, cfg frameConfig) (*bytes.Buffer, error) {
-	// 广播模式必须保证每一帧都是相同的内容, 所以不能使用字典优化压缩率
-	// Broadcast mode must ensure that every frame is the same, so you can't use a dictionary to optimize the compression rate.
-	var dict = internal.SelectValue(cfg.broadcast, nil, c.cpsWindow.dict)
+	// 广播模式必须保证每一帧都是相同的内容, 所以不能使用字典优化压缩率.
+	// 这里只在非广播模式下读取连接字典: 既保证广播帧与连接状态无关, 也避免读取
+	// cpsWindow.dict 与同一连接上的并发写产生数据竞争.
+	// Broadcast mode must ensure that every frame is the same, so you can't use a dictionary
+	// to optimize the compression rate. The connection dictionary is only read outside
+	// broadcast mode, which keeps broadcast frames independent of connection state and
+	// avoids racing with concurrent writes that replace cpsWindow.dict.
+	var dict []byte
+	if !cfg.broadcast {
+		dict = c.cpsWindow.dict
+	}
 	if err := c.deflater.Compress(payload, buf, dict); err != nil {
+		binaryPool.Put(buf)
 		return nil, err
 	}
 
 	var contents = buf.Bytes()
-	var payloadSize = buf.Len() - frameHeaderSize
+	payloadSize := buf.Len() - frameHeaderSize
 	var header = frameHeader{}
-	headerLength, maskBytes := header.GenerateHeader(c.isServer, cfg.fin, true, opcode, payloadSize)
+	headerLength, maskBytes, err := header.GenerateHeader(c.isServer, cfg.fin, true, opcode, payloadSize, c.maskKeyGenerator)
+	if err != nil {
+		binaryPool.Put(buf)
+		return nil, err
+	}
 	if !c.isServer {
 		internal.MaskXOR(contents[frameHeaderSize:], maskBytes)
 	}
@@ -252,7 +270,9 @@ func (c *Broadcaster) writeFrame(socket *Conn, frame *bytes.Buffer) error {
 	}
 	socket.mu.Lock()
 	var err = internal.WriteN(socket.conn, frame.Bytes())
-	_, _ = socket.cpsWindow.Write(c.payload)
+	if c.opcode.isDataFrame() {
+		_, _ = socket.cpsWindow.Write(c.payload)
+	}
 	socket.mu.Unlock()
 	return err
 }
@@ -268,6 +288,15 @@ func (c *Broadcaster) Broadcast(socket *Conn, callback func(error)) error {
 	var msg = c.msgs[idx]
 
 	msg.once.Do(func() {
+		// 广播帧不读写连接的压缩字典, 只有客户端连接需要这把锁来串行化掩码生成器;
+		// 服务端连接不加锁, 避免某个慢连接的写操作把整个广播阻塞在 sync.Once 上.
+		// Broadcast frames never touch the connection's compression dictionary, so only a
+		// client connection needs the lock to serialize the mask key generator. A server
+		// connection must not make the whole broadcast wait behind a slow write.
+		if !socket.isServer {
+			socket.mu.Lock()
+			defer socket.mu.Unlock()
+		}
 		msg.frame, msg.err = socket.genFrame(c.opcode, internal.Bytes(c.payload), frameConfig{
 			fin:           true,
 			compress:      socket.pd.Enabled,

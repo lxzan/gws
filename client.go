@@ -3,9 +3,9 @@ package gws
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
-	"encoding/binary"
 	"fmt"
 	"net"
 	"net/http"
@@ -110,8 +110,9 @@ func (c *connector) request() (*http.Response, *bufio.Reader, error) {
 	}
 	if c.secWebsocketKey == "" {
 		var key [16]byte
-		binary.BigEndian.PutUint64(key[0:8], internal.AlphabetNumeric.Uint64())
-		binary.BigEndian.PutUint64(key[8:16], internal.AlphabetNumeric.Uint64())
+		if _, err := rand.Read(key[:]); err != nil {
+			return nil, nil, err
+		}
 		c.secWebsocketKey = base64.StdEncoding.EncodeToString(key[0:])
 		r.Header.Set(internal.SecWebSocketKey.Key, c.secWebsocketKey)
 	}
@@ -186,6 +187,7 @@ func (c *connector) handshake() (*Conn, *http.Response, error) {
 		br:                br,
 		continuationFrame: continuationFrame{},
 		fh:                frameHeader{},
+		maskKeyGenerator:  internal.NewMaskKeyGenerator(),
 		handler:           c.eventHandler,
 		closed:            0,
 		deflater:          new(deflater),
