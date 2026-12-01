@@ -253,7 +253,9 @@ func (c *Broadcaster) writeFrame(socket *Conn, frame *bytes.Buffer) error {
 	}
 	socket.mu.Lock()
 	var err = internal.WriteN(socket.conn, frame.Bytes())
-	_, _ = socket.cpsWindow.Write(c.payload)
+	if c.opcode.isDataFrame() {
+		_, _ = socket.cpsWindow.Write(c.payload)
+	}
 	socket.mu.Unlock()
 	return err
 }

@@ -1044,3 +1044,43 @@ func TestConn_ControlFrameCompressWindow(t *testing.T) {
 		})
 	}
 }
+
+// 广播控制帧走的是 Broadcaster.writeFrame, 同样不能写入压缩窗口,
+// 否则窗口内容与对端的解压窗口不一致.
+// Control frames sent through Broadcaster must not enter the compression window either,
+// otherwise the window desynchronizes from the peer's decompression window.
+func TestBroadcaster_ControlFrameCompressWindow(t *testing.T) {
+	var cases = []struct {
+		name   string
+		opcode Opcode
+	}{
+		{"ping", OpcodePing},
+		{"pong", OpcodePong},
+	}
+	for _, item := range cases {
+		t.Run(item.name, func(t *testing.T) {
+			var as = assert.New(t)
+			server, client := newTakeoverPeer(t, new(webSocketMocker), new(webSocketMocker))
+			t.Cleanup(func() {
+				_ = server.NetConn().Close()
+				_ = client.NetConn().Close()
+			})
+			go client.ReadLoop()
+
+			var done = make(chan error, 1)
+			var broadcaster = NewBroadcaster(item.opcode, []byte("0123456789"))
+			as.NoError(broadcaster.Broadcast(server, func(err error) { done <- err }))
+			broadcaster.Close()
+			select {
+			case err := <-done:
+				as.NoError(err)
+			case <-time.After(time.Second):
+				as.FailNow("broadcast callback was not invoked")
+			}
+
+			// 控制帧不参与压缩, 不应出现在压缩窗口中
+			as.Empty(server.cpsWindow.dict)
+			as.True(server.cpsWindow.enabled)
+		})
+	}
+}
