@@ -1006,6 +1006,10 @@ func TestConn_WriteFile(t *testing.T) {
 func newTakeoverPeer(t *testing.T, serverHandler, clientHandler Event) (server, client *Conn) {
 	var pd = PermessageDeflate{Enabled: true, ServerContextTakeover: true, ClientContextTakeover: true}
 	var upgrader = NewUpgrader(serverHandler, &ServerOption{PermessageDeflate: pd})
+	return newDeflatePeer(t, upgrader, clientHandler, pd)
+}
+
+func newDeflatePeer(t *testing.T, upgrader *Upgrader, clientHandler Event, pd PermessageDeflate) (server, client *Conn) {
 	var s, c = net.Pipe()
 	var ch = make(chan *Conn, 1)
 	go func() {
@@ -1110,6 +1114,68 @@ func TestBroadcaster_ControlFrameCompressWindow(t *testing.T) {
 			// 控制帧不参与压缩, 不应出现在压缩窗口中
 			as.Empty(server.cpsWindow.dict)
 			as.True(server.cpsWindow.enabled)
+		})
+	}
+}
+
+func TestBroadcaster_CompressWindow(t *testing.T) {
+	// Shorter than the default threshold, so a socket without context takeover sends it uncompressed
+	var msg = `{"type":"price_update","symbol":"BTC-USD","bid":"97123.10","ask":"97124.55","volume":"1834.221","exchange":"example","sequence":1048576}`
+	var takeover = PermessageDeflate{Enabled: true, ServerContextTakeover: true, ClientContextTakeover: true}
+	var cases = []struct {
+		name       string
+		plainFirst bool
+	}{
+		{"uncompressed frame", true},
+		{"compressed frame", false},
+	}
+	for _, item := range cases {
+		t.Run(item.name, func(t *testing.T) {
+			var as = assert.New(t)
+			var upgrader = NewUpgrader(new(webSocketMocker), &ServerOption{PermessageDeflate: takeover})
+			var received = make(chan string, 2)
+			var closed = make(chan error, 1)
+			var clientHandler = new(webSocketMocker)
+			clientHandler.onMessage = func(socket *Conn, message *Message) {
+				received <- message.Data.String()
+			}
+			clientHandler.onClose = func(socket *Conn, err error) {
+				closed <- err
+			}
+			plainServer, plainClient := newDeflatePeer(t, upgrader, new(webSocketMocker), PermessageDeflate{Enabled: true})
+			server, client := newDeflatePeer(t, upgrader, clientHandler, takeover)
+			go plainServer.ReadLoop()
+			go plainClient.ReadLoop()
+			go server.ReadLoop()
+			go client.ReadLoop()
+
+			var b = NewBroadcaster(OpcodeText, []byte(msg))
+			var done = make(chan error, 2)
+			var sockets = []*Conn{server, plainServer}
+			if item.plainFirst {
+				sockets = []*Conn{plainServer, server}
+			}
+			for _, socket := range sockets {
+				as.NoError(b.Broadcast(socket, func(err error) { done <- err }))
+			}
+			for i := 0; i < 2; i++ {
+				as.NoError(<-done)
+			}
+			as.NoError(server.WriteString(msg))
+			for i := 0; i < 2; i++ {
+				select {
+				case s := <-received:
+					as.Equal(msg, s)
+				case err := <-closed:
+					as.FailNow("connection closed", "%v", err)
+				case <-time.After(time.Second):
+					as.FailNow("timeout")
+				}
+			}
+			as.Equal(client.dpsWindow.dict, server.cpsWindow.dict)
+			_ = b.Close()
+			_ = server.NetConn().Close()
+			_ = plainServer.NetConn().Close()
 		})
 	}
 }
