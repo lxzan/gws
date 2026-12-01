@@ -473,7 +473,11 @@ func TestReadFrame_LargeDeclaredLengthDoesNotPreallocate(t *testing.T) {
 	}
 
 	allocated := func(read func(server *Conn) error, frame []byte, deflate bool) uint64 {
-		var serverOption = &ServerOption{PermessageDeflate: PermessageDeflate{Enabled: deflate}}
+		// 显式指定上限, 使本用例不依赖默认的 ReadMaxPayloadSize 取值.
+		var serverOption = &ServerOption{
+			PermessageDeflate:  PermessageDeflate{Enabled: deflate},
+			ReadMaxPayloadSize: declared,
+		}
 		var clientOption = &ClientOption{PermessageDeflate: PermessageDeflate{Enabled: deflate}}
 		server, client := newPeer(new(BuiltinEventHandler), serverOption, new(BuiltinEventHandler), clientOption)
 		go func() {

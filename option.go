@@ -22,11 +22,11 @@ const (
 
 	// 默认的读取最大负载大小
 	// Default maximum payload size for reading
-	defaultReadMaxPayloadSize = 16 * 1024 * 1024
+	defaultReadMaxPayloadSize = 1 * 1024 * 1024
 
 	// 默认的写入最大负载大小
 	// Default maximum payload size for writing
-	defaultWriteMaxPayloadSize = 16 * 1024 * 1024
+	defaultWriteMaxPayloadSize = 1 * 1024 * 1024
 
 	// 默认的压缩阈值
 	// Default compression threshold
