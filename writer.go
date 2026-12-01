@@ -270,7 +270,10 @@ func (c *Broadcaster) writeFrame(socket *Conn, frame *bytes.Buffer) error {
 	}
 	socket.mu.Lock()
 	var err = internal.WriteN(socket.conn, frame.Bytes())
-	if c.opcode.isDataFrame() {
+	// The peer adds a message to its window only if it was compressed, which control frames never are
+	var header frameHeader
+	copy(header[:], frame.Bytes())
+	if header.GetRSV1() {
 		_, _ = socket.cpsWindow.Write(c.payload)
 	}
 	socket.mu.Unlock()
