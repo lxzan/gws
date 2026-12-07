@@ -339,10 +339,13 @@ func (c *Server) RunTLS(addr string, certFile, keyFile string) error {
 		return err
 	}
 
+	// Do not write back to c.option: RunTLS may be called concurrently on the same Server.
+	var config *tls.Config
 	if c.option.TlsConfig == nil {
-		c.option.TlsConfig = &tls.Config{}
+		config = &tls.Config{}
+	} else {
+		config = c.option.TlsConfig.Clone()
 	}
-	config := c.option.TlsConfig.Clone()
 	config.Certificates = []tls.Certificate{cert}
 	config.NextProtos = []string{"http/1.1"}
 
