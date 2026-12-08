@@ -55,13 +55,17 @@ func NewClient(handler Event, option *ClientOption) (*Conn, *http.Response, erro
 		return nil, nil, err
 	}
 	if tlsEnabled {
+		// Work on a copy: the caller's *tls.Config may be shared by concurrent NewClient calls.
+		var config *tls.Config
 		if option.TlsConfig == nil {
-			option.TlsConfig = &tls.Config{}
+			config = &tls.Config{}
+		} else {
+			config = option.TlsConfig.Clone()
 		}
-		if option.TlsConfig.ServerName == "" {
-			option.TlsConfig.ServerName = URL.Hostname()
+		if config.ServerName == "" {
+			config.ServerName = URL.Hostname()
 		}
-		c.conn = tls.Client(c.conn, option.TlsConfig)
+		c.conn = tls.Client(c.conn, config)
 	}
 
 	client, resp, err := c.handshake()

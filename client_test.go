@@ -352,7 +352,8 @@ func TestNewClientWSS(t *testing.T) {
 		}
 		_, resp, err := NewClient(&BuiltinEventHandler{}, opts)
 		as.NoError(err)
-		as.Equal(opts.TlsConfig.ServerName, resp.Request.URL.Hostname())
+		as.Empty(opts.TlsConfig.ServerName) // NewClient must not mutate the caller's config
+		as.NotEmpty(resp.Request.URL.Hostname())
 	})
 
 	t.Run("", func(t *testing.T) {
