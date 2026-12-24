@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"hash/fnv"
 	"io"
+	"net"
 	"net/url"
 	"reflect"
 	"strings"
@@ -263,6 +264,8 @@ func TestIsIPv6(t *testing.T) {
 	assert.False(t, IsIPv6("192.168.1.1"))
 	assert.False(t, IsIPv6("google.com"))
 	assert.True(t, IsIPv6("2001:0:2851:b9f0:3866:a7c6:871b:706a"))
+	assert.True(t, IsIPv6("fe80::1%eth0"))
+	assert.True(t, IsIPv6("::ffff:192.0.2.1"))
 }
 
 func TestGetAddrFromURL(t *testing.T) {
@@ -288,6 +291,24 @@ func TestGetAddrFromURL(t *testing.T) {
 		u, _ := url.Parse("ws://google.com/connect")
 		addr := GetAddrFromURL(u, false)
 		assert.Equal(t, addr, "google.com:80")
+	})
+
+	t.Run("ipv6 with zone", func(t *testing.T) {
+		u, err := url.Parse("ws://[fe80::1%25eth0]:8080/connect")
+		assert.NoError(t, err)
+		addr := GetAddrFromURL(u, false)
+		assert.Equal(t, "[fe80::1%eth0]:8080", addr)
+		host, port, err := net.SplitHostPort(addr)
+		assert.NoError(t, err)
+		assert.Equal(t, "fe80::1%eth0", host)
+		assert.Equal(t, "8080", port)
+	})
+
+	t.Run("ipv4-mapped ipv6", func(t *testing.T) {
+		u, err := url.Parse("ws://[::ffff:192.0.2.1]/connect")
+		assert.NoError(t, err)
+		addr := GetAddrFromURL(u, false)
+		assert.Equal(t, "[::ffff:192.0.2.1]:80", addr)
 	})
 }
 

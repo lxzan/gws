@@ -6,7 +6,7 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
-	"net"
+	"net/netip"
 	"net/url"
 	"reflect"
 	"strings"
@@ -295,11 +295,10 @@ func IsSameSlice[T comparable](a, b []T) bool {
 }
 
 func IsIPv6(ipStr string) bool {
-	ip := net.ParseIP(ipStr)
-	if ip == nil {
-		return false
-	}
-	return ip.To4() == nil
+	// netip.ParseAddr accepts zones (fe80::1%eth0), which net.ParseIP rejects,
+	// and Is6 stays true for IPv4-mapped addresses (::ffff:192.0.2.1).
+	ip, err := netip.ParseAddr(ipStr)
+	return err == nil && ip.Is6()
 }
 
 // GetAddrFromURL 根据URL获取网络连接地址
