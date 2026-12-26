@@ -1,11 +1,15 @@
 package gws
 
 import (
+	"bufio"
 	"errors"
-	"github.com/lxzan/gws/internal"
-	"github.com/stretchr/testify/assert"
+	"net"
+	"net/http"
 	"testing"
 	"time"
+
+	"github.com/lxzan/gws/internal"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestSlideWindow(t *testing.T) {
@@ -69,6 +73,118 @@ func TestNegotiation(t *testing.T) {
 		assert.True(t, pd.ServerContextTakeover)
 		assert.True(t, pd.ClientContextTakeover)
 	})
+}
+
+func newWindowBitsRequest(extensions string) *http.Request {
+	var request = &http.Request{Header: http.Header{}, Method: http.MethodGet}
+	request.Header.Set("Connection", "Upgrade")
+	request.Header.Set("Upgrade", "websocket")
+	request.Header.Set("Sec-WebSocket-Version", "13")
+	request.Header.Set("Sec-WebSocket-Key", "3tTS/Y+YGaM7TTnPuafHng==")
+	request.Header.Set("Sec-WebSocket-Extensions", extensions)
+	return request
+}
+
+// 服务端响应必须符合客户端声明的窗口参数
+// The server response must respect the window parameters offered by the client
+func TestWindowBitsNegotiation(t *testing.T) {
+	var cases = []struct {
+		name       string
+		serverBits int
+		clientBits int
+		offer      string
+		response   string
+	}{
+		{"client bits not offered", 12, 12, "permessage-deflate", "permessage-deflate; server_max_window_bits=12"},
+		{"client bits offered", 12, 12, "permessage-deflate; client_max_window_bits", "permessage-deflate; server_max_window_bits=12; client_max_window_bits=12"},
+		{"client bits offered with value", 12, 12, "permessage-deflate; client_max_window_bits=15", "permessage-deflate; server_max_window_bits=12; client_max_window_bits=12"},
+		{"client bits offered with smaller value", 12, 12, "permessage-deflate; client_max_window_bits=9", "permessage-deflate; server_max_window_bits=12"},
+		{"client bits not limited", 15, 15, "permessage-deflate; client_max_window_bits", "permessage-deflate"},
+		{"server bits equal", 12, 15, "permessage-deflate; server_max_window_bits=12", "permessage-deflate; server_max_window_bits=12"},
+		{"server bits larger", 12, 15, "permessage-deflate; server_max_window_bits=15", "permessage-deflate; server_max_window_bits=12"},
+		{"server bits offered as default", 15, 15, "permessage-deflate; server_max_window_bits=15", "permessage-deflate; server_max_window_bits=15"},
+		{"server bits smaller", 12, 15, "permessage-deflate; server_max_window_bits=10", ""},
+		{"server bits smaller than default", 15, 15, "permessage-deflate; server_max_window_bits=12", ""},
+		{"first offer is used", 12, 12, "permessage-deflate; server_max_window_bits=15, permessage-deflate; server_max_window_bits=10; client_max_window_bits", "permessage-deflate; server_max_window_bits=12"},
+		{"first offer is declined", 12, 12, "permessage-deflate; server_max_window_bits=10, permessage-deflate; client_max_window_bits", "permessage-deflate; server_max_window_bits=12; client_max_window_bits=12"},
+		{"other extension", 12, 12, "other; server_max_window_bits=10; client_max_window_bits, permessage-deflate", "permessage-deflate; server_max_window_bits=12"},
+		{"only another extension", 12, 12, "x-permessage-deflate", ""},
+	}
+	for _, item := range cases {
+		t.Run(item.name, func(t *testing.T) {
+			var upgrader = NewUpgrader(new(BuiltinEventHandler), &ServerOption{PermessageDeflate: PermessageDeflate{
+				Enabled:               true,
+				ServerContextTakeover: true,
+				ClientContextTakeover: true,
+				ServerMaxWindowBits:   item.serverBits,
+				ClientMaxWindowBits:   item.clientBits,
+			}})
+			s, c := net.Pipe()
+			defer s.Close()
+			defer c.Close()
+			go upgrader.UpgradeFromConn(s, bufio.NewReader(s), newWindowBitsRequest(item.offer))
+
+			resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+			if !assert.NoError(t, err) {
+				return
+			}
+			assert.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+			assert.Equal(t, item.response, resp.Header.Get("Sec-WebSocket-Extensions"))
+		})
+	}
+}
+
+// 未声明 client_max_window_bits 的客户端会使用 32KB 窗口, 服务端必须能够解压
+// A client that did not offer client_max_window_bits uses a 32KB window, which the server must be able to decompress
+func TestClientWindowNotOffered(t *testing.T) {
+	const count = 10
+	var serverHandler, clientHandler = new(webSocketMocker), new(webSocketMocker)
+	serverHandler.onMessage = func(socket *Conn, message *Message) {
+		_ = socket.WriteMessage(message.Opcode, message.Bytes())
+	}
+	var received = make(chan string, count)
+	clientHandler.onMessage = func(socket *Conn, message *Message) { received <- message.Data.String() }
+
+	var upgrader = NewUpgrader(serverHandler, &ServerOption{PermessageDeflate: PermessageDeflate{
+		Enabled:               true,
+		ServerContextTakeover: true,
+		ClientContextTakeover: true,
+	}})
+	s, c := net.Pipe()
+	defer s.Close()
+	defer c.Close()
+	go func() {
+		if socket, err := upgrader.UpgradeFromConn(s, bufio.NewReader(s), newWindowBitsRequest("permessage-deflate")); err == nil {
+			socket.ReadLoop()
+		}
+	}()
+
+	var br = bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, nil)
+	if !assert.NoError(t, err) {
+		return
+	}
+	var clientOption = initClientOption(&ClientOption{})
+	var pd = permessageNegotiation(resp.Header.Get("Sec-WebSocket-Extensions"))
+	pd.Enabled, pd.Level, pd.PoolSize = true, defaultCompressLevel, 1
+	pd.ClientMaxWindowBits = 15
+	var client = serveWebSocket(false, clientOption.getConfig(), newSmap(), c, br, clientHandler, true, "", pd)
+	client.cpsWindow.initialize(nil, pd.ClientMaxWindowBits)
+	client.dpsWindow.initialize(nil, pd.ServerMaxWindowBits)
+	go client.ReadLoop()
+
+	// 重复的内容相距 20000 字节, 超出 4KB 窗口
+	// The repeated content is 20000 bytes apart, beyond a 4KB window
+	var payload = internal.AlphabetNumeric.Generate(20000)
+	for i := 0; i < count; i++ {
+		assert.NoError(t, client.WriteMessage(OpcodeText, payload))
+		select {
+		case message := <-received:
+			assert.Equal(t, string(payload), message)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("message %d was not echoed", i)
+		}
+	}
 }
 
 func TestPermessageNegotiation(t *testing.T) {

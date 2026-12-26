@@ -200,7 +200,7 @@ func (c *PermessageDeflate) genRequestHeader() string {
 
 // 生成响应头
 // Generate response headers
-func (c *PermessageDeflate) genResponseHeader() string {
+func (c *PermessageDeflate) genResponseHeader(offer string) string {
 	var options = make([]string, 0, 5)
 	options = append(options, internal.PermessageDeflate)
 	if !c.ServerContextTakeover {
@@ -209,7 +209,9 @@ func (c *PermessageDeflate) genResponseHeader() string {
 	if !c.ClientContextTakeover {
 		options = append(options, internal.ClientNoContextTakeover)
 	}
-	if c.ServerMaxWindowBits != 15 {
+	// RFC7692: 客户端声明了 server_max_window_bits 时, 响应必须包含该参数
+	// RFC7692: If the client offered server_max_window_bits, the response must include it
+	if c.ServerMaxWindowBits != 15 || strings.Contains(offer, internal.ServerMaxWindowBits) {
 		options = append(options, internal.ServerMaxWindowBits+internal.EQ+strconv.Itoa(c.ServerMaxWindowBits))
 	}
 	if c.ClientMaxWindowBits != 15 {

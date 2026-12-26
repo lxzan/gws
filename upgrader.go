@@ -128,13 +128,36 @@ func (c *Upgrader) hijack(w http.ResponseWriter) (net.Conn, *bufio.Reader, error
 	return netConn, br, nil
 }
 
+// 选择第一个服务端能够满足的 permessage-deflate 提议, 没有则返回空字符串
+// Selects the first permessage-deflate offer the server can satisfy, or returns an empty string
+func (c *Upgrader) selectOffer(extensions string) string {
+	for _, offer := range internal.Split(extensions, ",") {
+		// RFC7692: 压缩窗口超过客户端声明的 server_max_window_bits 时, 必须拒绝该提议.
+		// RFC7692: Decline an offer if the compression window exceeds its server_max_window_bits.
+		if strings.TrimSpace(strings.SplitN(offer, ";", 2)[0]) == internal.PermessageDeflate &&
+			c.option.PermessageDeflate.ServerMaxWindowBits <= permessageNegotiation(offer).ServerMaxWindowBits {
+			return offer
+		}
+	}
+	return ""
+}
+
 // 根据客户端和服务器的扩展协商结果获取 PermessageDeflate 配置
 // Gets the PermessageDeflate configuration based on the negotiation results between the client and server extensions
-func (c *Upgrader) getPermessageDeflate(extensions string) PermessageDeflate {
-	clientPD := permessageNegotiation(extensions)
+func (c *Upgrader) getPermessageDeflate(offer string) PermessageDeflate {
+	clientPD := permessageNegotiation(offer)
 	serverPD := c.option.PermessageDeflate
+
+	// RFC7692: 响应中的 client_max_window_bits 只能出现在客户端声明了该参数时, 且不能大于声明的值.
+	// 否则省略该参数, 此时客户端最多使用 32KB 的窗口.
+	// RFC7692: The response may contain client_max_window_bits only if the client offered it, and with a value
+	// no larger than the offered one. Otherwise leave it out; the client may then use a window of up to 32KB.
+	if !strings.Contains(offer, internal.ClientMaxWindowBits) || clientPD.ClientMaxWindowBits < serverPD.ClientMaxWindowBits {
+		serverPD.ClientMaxWindowBits = 15
+	}
+
 	pd := PermessageDeflate{
-		Enabled:               serverPD.Enabled && strings.Contains(extensions, internal.PermessageDeflate),
+		Enabled:               serverPD.Enabled && offer != "",
 		Threshold:             serverPD.Threshold,
 		Level:                 serverPD.Level,
 		PoolSize:              serverPD.PoolSize,
@@ -226,10 +249,10 @@ func (c *Upgrader) doUpgradeFromConn(netConn net.Conn, br *bufio.Reader, r *http
 	var rw = new(responseWriter).Init()
 	defer rw.Close()
 
-	var extensions = r.Header.Get(internal.SecWebSocketExtensions.Key)
-	var pd = c.getPermessageDeflate(extensions)
+	var offer = c.selectOffer(r.Header.Get(internal.SecWebSocketExtensions.Key))
+	var pd = c.getPermessageDeflate(offer)
 	if pd.Enabled {
-		rw.WithHeader(internal.SecWebSocketExtensions.Key, pd.genResponseHeader())
+		rw.WithHeader(internal.SecWebSocketExtensions.Key, pd.genResponseHeader(offer))
 	}
 
 	var websocketKey = r.Header.Get(internal.SecWebSocketKey.Key)
