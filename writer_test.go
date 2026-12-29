@@ -1179,3 +1179,17 @@ func TestBroadcaster_CompressWindow(t *testing.T) {
 		})
 	}
 }
+
+// Control frames must not carry more than 125 bytes (RFC 6455 section 5.5);
+// the reader rejects such frames, so the writer must not emit them either.
+func TestWriteControlFrameTooLarge(t *testing.T) {
+	for _, opcode := range []Opcode{OpcodePing, OpcodePong} {
+		server, client := newPeer(new(webSocketMocker), &ServerOption{}, new(webSocketMocker), &ClientOption{})
+		go client.ReadLoop()
+		// 125 bytes is the largest legal control payload.
+		assert.NoError(t, server.WriteMessage(opcode, make([]byte, 125)))
+		assert.ErrorIs(t, server.WriteMessage(opcode, make([]byte, 126)), ErrMessageTooLarge)
+		_ = server.NetConn().Close()
+		_ = client.NetConn().Close()
+	}
+}
