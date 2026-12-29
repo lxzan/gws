@@ -1179,3 +1179,26 @@ func TestBroadcaster_CompressWindow(t *testing.T) {
 		})
 	}
 }
+
+// 连接关闭时仍有写操作在进行
+// Writes are still in progress while the connection closes
+func TestConn_CloseDuringWrite(t *testing.T) {
+	var pd = PermessageDeflate{Enabled: true, ServerContextTakeover: true, ClientContextTakeover: true, Threshold: 1}
+	var payload = bytes.Repeat([]byte("ab"), 300)
+	for i := 0; i < 200; i++ {
+		server, client := newPeer(new(BuiltinEventHandler), &ServerOption{PermessageDeflate: pd}, new(BuiltinEventHandler), &ClientOption{PermessageDeflate: pd})
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() { defer wg.Done(); server.ReadLoop() }()
+		go func() { defer wg.Done(); client.ReadLoop() }()
+		go func() {
+			defer wg.Done()
+			for server.WriteMessage(OpcodeText, payload) == nil {
+			}
+		}()
+		time.Sleep(time.Duration(i) * time.Microsecond)
+		go func() { _ = server.WriteClose(1000, nil) }()
+		_ = client.NetConn().Close()
+		wg.Wait()
+	}
+}

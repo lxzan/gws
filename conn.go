@@ -171,10 +171,15 @@ func (c *Conn) handleReadError(err error) {
 		c.br.Reset(nil)
 		c.config.brPool.Put(c.br)
 		c.br = nil
+		// 可能仍有写操作在使用压缩窗口, 回收时需要持有写锁
+		// A write may still be using the compression window, so take the write lock to reclaim it
+		c.mu.Lock()
 		if c.cpsWindow.enabled {
 			c.config.cswPool.Put(c.cpsWindow.dict)
 			c.cpsWindow.dict = nil
+			c.cpsWindow.enabled = false
 		}
+		c.mu.Unlock()
 		if c.dpsWindow.enabled {
 			c.config.dswPool.Put(c.dpsWindow.dict)
 			c.dpsWindow.dict = nil
