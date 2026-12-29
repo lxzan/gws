@@ -169,6 +169,11 @@ func (c *Conn) genFrame(opcode Opcode, payload internal.Payload, cfg frameConfig
 	if opcode == OpcodeText && !payload.CheckEncoding(cfg.checkEncoding, uint8(opcode)) {
 		return nil, ErrTextEncoding
 	}
+	// RFC 6455 section 5.5: control frames must not carry more than
+	// 125 bytes; the reader rejects larger ones as protocol errors.
+	if !opcode.isDataFrame() && n > internal.ThresholdV1 {
+		return nil, ErrMessageTooLarge
+	}
 	if n > c.config.WriteMaxPayloadSize {
 		return nil, ErrMessageTooLarge
 	}
